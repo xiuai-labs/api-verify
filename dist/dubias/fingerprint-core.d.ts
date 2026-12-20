@@ -1,0 +1,11 @@
+export declare const VALUE_MIN = 1;
+export declare const VALUE_MAX = 355;
+export declare const DIMENSION: number;
+export declare const ALPHA = 0.5;
+export declare const ANOMALOUS_MINIMUM = 200;
+export declare function parseNumbers(text: string): number[];
+export declare function requestedNumbers(numbers: readonly number[], expectedCount: number): number[];
+export declare function countNumbers(numbers: readonly number[]): number[];
+export declare function hellingerFeature(counts: readonly number[]): number[];
+export declare function orderedBlockFeature(numbers: readonly number[]): number[];
+export declare function anomalousSamples(texts: readonly string[]): number[];

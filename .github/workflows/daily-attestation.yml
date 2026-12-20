@@ -1,0 +1,70 @@
+name: XiuAI Public API Verification Attestation
+
+on:
+  schedule:
+    - cron: '0 2 * * *'
+  workflow_dispatch:
+    inputs:
+      targets:
+        description: 'Optional comma-separated protocol:model overrides for new model releases'
+        required: false
+        default: ''
+      claude_tracks:
+        description: 'Claude verification tracks (both | cc | api)'
+        required: false
+        default: 'both'
+
+permissions:
+  contents: read
+
+jobs:
+  attest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+      - name: Install official Claude Code CLI
+        run: |
+          npm install -g @anthropic-ai/claude-code
+          claude --version
+      - name: Run live dual-track multi-layer attestation
+        env:
+          XIUAI_VERIFY_API_KEY: ${{ secrets.XIUAI_VERIFY_API_KEY }}
+          ATTESTATION_PUBLISH_URL: ${{ secrets.ATTESTATION_PUBLISH_URL }}
+          ATTESTATION_WRITE_TOKEN: ${{ secrets.ATTESTATION_WRITE_TOKEN }}
+          INPUT_TARGETS: ${{ github.event.inputs.targets }}
+          INPUT_CLAUDE_TRACKS: ${{ github.event.inputs.claude_tracks || 'both' }}
+        run: |
+          if [ -n "$INPUT_TARGETS" ]; then
+            node --experimental-strip-types scripts/attestation-cron.mjs \
+              --base-url https://router-api.xiu.ai \
+              --cadence-hours 24 \
+              --delay-ms 4500 \
+              --jitter-ms 3500 \
+              --claude-delay-ms 18000 \
+              --claude-jitter-ms 10000 \
+              --claude-tracks "$INPUT_CLAUDE_TRACKS" \
+              --targets "$INPUT_TARGETS" \
+              --out ./attestation-latest.json
+          else
+            node --experimental-strip-types scripts/attestation-cron.mjs \
+              --sync-catalog \
+              --base-url https://router-api.xiu.ai \
+              --cadence-hours 24 \
+              --delay-ms 4500 \
+              --jitter-ms 3500 \
+              --claude-delay-ms 18000 \
+              --claude-jitter-ms 10000 \
+              --claude-tracks "$INPUT_CLAUDE_TRACKS" \
+              --out ./attestation-latest.json
+          fi
+      - name: Upload sanitized attestation artifact
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: xiuai-attestation-snapshot
+          path: ./attestation-latest.json
+          if-no-files-found: warn

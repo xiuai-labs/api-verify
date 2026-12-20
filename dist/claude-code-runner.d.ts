@@ -1,0 +1,83 @@
+import { type ChildProcess } from 'node:child_process';
+import { type DubiasManifest, type SharedDetector } from './dubias/index.ts';
+import { type ParsedCompletion } from './sse.ts';
+import type { CircuitBreakInfo, FingerprintChallenge, LayerSelection, VerifyProgressEvent, VerifyReport } from './types.ts';
+export declare const DEFAULT_MAX_MESSAGES_REQUESTS_PER_RUN = 5;
+export declare const DEFAULT_MAX_CONSECUTIVE_ZERO_OUTPUT = 2;
+export declare const DEFAULT_CC_L4_RETRY_DELAY_MS = 5000;
+export type LocalProxyGuardReason = 'messages_limit' | 'consecutive_zero_output' | 'upstream_circuit_break';
+export type LocalProxyGuardEvent = {
+    readonly reason: LocalProxyGuardReason;
+    readonly message: string;
+    readonly model: string | null;
+    readonly messagesRequestCount: number;
+};
+export type CapturedAnthropicExchange = {
+    readonly method: string;
+    readonly path: string;
+    readonly requestedModel: string | null;
+    readonly clientIdentity: string | null;
+    readonly status: number;
+    readonly requestHeaders: Readonly<Record<string, string>>;
+    readonly parsed: ParsedCompletion | null;
+    readonly circuitBreak: CircuitBreakInfo | null;
+    readonly errorText: string | null;
+    readonly localGuardBlocked?: boolean;
+};
+export type TransparentAnthropicProxyHandle = {
+    readonly origin: string;
+    readonly port: number;
+    readonly exchanges: readonly CapturedAnthropicExchange[];
+    readonly waitForIdle: () => Promise<void>;
+    readonly clearExchanges: () => void;
+    readonly setRunGuardListener: (listener: ((event: LocalProxyGuardEvent) => void) | null) => void;
+    readonly getRunMessagesRequestCount: () => number;
+    readonly getLastGuardEvent: () => LocalProxyGuardEvent | null;
+    readonly close: () => Promise<void>;
+};
+export type TransparentProxyOptions = {
+    readonly targetBaseUrl: string;
+    readonly apiKey: string;
+    readonly fetchImpl?: typeof fetch;
+    readonly maxMessagesRequestsPerRun?: number;
+    readonly maxConsecutiveZeroOutput?: number;
+    readonly onCapturedExchange?: (exchange: CapturedAnthropicExchange) => void;
+    readonly onLocalGuardTriggered?: (event: LocalProxyGuardEvent) => void;
+};
+export type ClaudeCliSpawnFn = (command: string, args: readonly string[], options: {
+    readonly cwd: string;
+    readonly env: NodeJS.ProcessEnv;
+    readonly stdio: ['ignore', 'pipe', 'pipe'];
+}) => ChildProcess;
+export type RunClaudeCodeOptions = {
+    readonly baseUrl: string;
+    readonly apiKey: string;
+    readonly model: string;
+    readonly manifest: DubiasManifest;
+    readonly detector?: SharedDetector;
+    readonly claudeCliPath?: string;
+    readonly layers?: Partial<Pick<LayerSelection, 'layer1' | 'layer2' | 'layer3' | 'layer4' | 'layer4Needle16k'>>;
+    readonly challenges?: readonly FingerprintChallenge[];
+    readonly sampleRetries?: number;
+    readonly sampleRetryDelayMs?: number;
+    readonly l4RetryDelayMs?: number;
+    readonly maxRounds?: number;
+    readonly maxMessagesRequestsPerRun?: number;
+    readonly maxConsecutiveZeroOutput?: number;
+    readonly timeoutMs?: number;
+    readonly sanitySeed?: number;
+    readonly signal?: AbortSignal;
+    readonly fetchImpl?: typeof fetch;
+    readonly spawnImpl?: ClaudeCliSpawnFn;
+    readonly onProgress?: (event: VerifyProgressEvent) => void;
+};
+export declare function startTransparentAnthropicProxy(options: TransparentProxyOptions): Promise<TransparentAnthropicProxyHandle>;
+export declare function detectClaudeCliVersion(claudeCliPath?: string, spawnImpl?: ClaudeCliSpawnFn): Promise<{
+    readonly available: boolean;
+    readonly version: string | null;
+}>;
+export declare function buildClaudeCliArgs(model: string, prompt: string, effort?: 'low' | 'medium' | 'high'): readonly string[];
+export declare function buildClaudeCliEnv(proxyOrigin: string, apiKey: string): NodeJS.ProcessEnv;
+export declare const CLAUDE_CODE_L3_SKIP_CHECK_ID = "l3-claude-code-builtin-context";
+export declare const CLAUDE_CODE_L3_SKIP_REASON = "Claude Code CLI injects its official ~22K built-in system prompt and tool definitions, which shifts bare-prompt Dubias fingerprint calibration; bare-prompt model fingerprint attribution is covered independently by the Standard API track.";
+export declare function runClaudeCodeVerificationSuite(options: RunClaudeCodeOptions): Promise<VerifyReport>;
