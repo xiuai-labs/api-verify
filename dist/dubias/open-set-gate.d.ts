@@ -1,4 +1,4 @@
-import type { FingerprintCandidate, OpenSetGateDecision, SequenceShapeReport } from '../types.ts';
+import type { FingerprintCandidate, OpenSetGateDecision, SequenceShapeReport } from '../types.js';
 export declare const DEFAULT_OPEN_SET_CONFIDENCE_FLOOR = 0.75;
 export declare const DEFAULT_OPEN_SET_RIVAL_RATIO = 1.65;
 export type LibraryModelDescriptor = string | {

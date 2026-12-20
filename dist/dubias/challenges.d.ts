@@ -1,4 +1,4 @@
-import type { ChallengeLanguage, FingerprintChallenge } from '../types.ts';
+import type { ChallengeLanguage, FingerprintChallenge } from '../types.js';
 export declare function buildSingleChallenge(index: number, options?: {
     readonly language?: ChallengeLanguage;
     readonly excludeLanguages?: readonly ChallengeLanguage[];

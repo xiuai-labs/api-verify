@@ -1,4 +1,4 @@
-import type { ApiProtocol, CircuitBreakInfo, SseJitterMetrics, TokenUsageSummary } from './types.ts';
+import type { ApiProtocol, CircuitBreakInfo, SseJitterMetrics, TokenUsageSummary } from './types.js';
 export type AnthropicContentBlock = {
     readonly type: 'text';
     readonly text: string;

@@ -2,8 +2,10 @@
 
 Open-source, zero-dependency, MIT-licensed multi-layer LLM API authenticity verification engine, CLI, real Claude Code transparent probe runner, and stateless anti-SSRF CORS proxy + attestation KV worker.
 
+- Package: `@xiuai/api-verify` (`v1.0.0`, Node.js `>=20.0.0`, prebuilt ESM)
 - Repository: `https://github.com/xiuai-labs/api-verify`
-- Live web center: `https://xiu.ai/verify`
+- Homepage / Live web center: `https://xiu.ai/verify`
+- Issues: `https://github.com/xiuai-labs/api-verify/issues`
 
 Designed to verify native protocol pass-through, cryptographic signatures, tokenizer lineage, open-source behavioral fingerprints, and flagship anti-downgrade sanity bounds—without relying on provider self-claims or subjective leaderboards.
 
@@ -71,6 +73,19 @@ Useful flags:
 - `--with-ec2` / `--no-ec2` — Opt into (or explicitly disable) 62-class EC² active tokenizer probing (off by default)
 - `--needle-16k` — Include the 16K structured-log needle retrieval task in Layer 4
 - `--out report.json` — Save the sanitized report (API keys stripped) with SHA-256 digest
+- `-v, --version` — Print `@xiuai/api-verify` package version
+- `-h, --help` — Print CLI usage and options
+
+## Programmatic ESM API
+
+All package entry points resolve to prebuilt ESM JavaScript (`dist/*.js`) with TypeScript declarations (`dist/*.d.ts`), requiring no TypeScript transpilation at runtime on Node.js 20+:
+
+```js
+import { runVerificationSuite, sanitizeReportForExport } from '@xiuai/api-verify'
+import { runClaudeCodeVerificationSuite } from '@xiuai/api-verify/claude-code'
+import { decodeCompressedDetector, scoreSharedOutputs } from '@xiuai/api-verify/dubias'
+import { proxyRequest } from '@xiuai/api-verify/worker'
+```
 
 ## Stateless Anti-SSRF CORS Proxy & Cloud Attestation KV Worker
 
@@ -96,10 +111,10 @@ Supports `--resume` to skip already-passed models and tracks incrementally.
 ## Verification & Privacy Audit
 
 ```bash
-pnpm build
-pnpm test
-pnpm typecheck
-pnpm privacy-audit
+npm run build
+npm test
+npm run typecheck
+npm run privacy-audit
 ```
 
 ## License & Attribution

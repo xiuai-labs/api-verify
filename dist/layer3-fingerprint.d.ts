@@ -1,5 +1,5 @@
-import { type DubiasManifest, type ImagePromptPayload, type PromptImageRenderer, type SharedDetector, type SharedScoreOutput } from './dubias/index.ts';
-import type { ApiProtocol, ChallengeLanguage, DubiasBaselineMeta, FingerprintChallenge, FingerprintSampleResult, Layer3Result, VerifyTargetConfig, VerifyTransport } from './types.ts';
+import { type DubiasManifest, type ImagePromptPayload, type PromptImageRenderer, type SharedDetector, type SharedScoreOutput } from './dubias/index.js';
+import type { ApiProtocol, ChallengeLanguage, DubiasBaselineMeta, FingerprintChallenge, FingerprintSampleResult, Layer3Result, VerifyTargetConfig, VerifyTransport } from './types.js';
 export declare function extractBaselineMeta(manifest: DubiasManifest): DubiasBaselineMeta;
 export declare function buildChallengeRequestBody(protocol: ApiProtocol, model: string, prompt: string | ImagePromptPayload): Record<string, unknown>;
 export declare function analyzeSampleReply(challenge: FingerprintChallenge, text: string, usedImageMode: boolean, error?: string): FingerprintSampleResult;

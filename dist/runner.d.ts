@@ -1,6 +1,6 @@
-import type { DubiasManifest, PromptImageRenderer, SharedDetector } from './dubias/index.ts';
-import { type TokenizerBank } from './layer2-tokenizer.ts';
-import type { ApiProtocol, LayerSelection, VerifyProgressEvent, VerifyReport, VerifyTargetConfig, VerifyTransport } from './types.ts';
+import type { DubiasManifest, PromptImageRenderer, SharedDetector } from './dubias/index.js';
+import { type TokenizerBank } from './layer2-tokenizer.js';
+import type { ApiProtocol, LayerSelection, VerifyProgressEvent, VerifyReport, VerifyTargetConfig, VerifyTransport } from './types.js';
 export declare function defaultLayersForTarget(_protocol: ApiProtocol, model: string): LayerSelection;
 export type RunVerificationOptions = {
     readonly target: VerifyTargetConfig;

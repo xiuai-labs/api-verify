@@ -1,4 +1,4 @@
-import type { Layer4Result, SanityTaskResult, SanityTaskSpec, VerifyTargetConfig, VerifyTransport } from './types.ts';
+import type { Layer4Result, SanityTaskResult, SanityTaskSpec, VerifyTargetConfig, VerifyTransport } from './types.js';
 export declare function generateStateMachineTask(seed?: number): SanityTaskSpec;
 export declare function generateBoundaryCodeTask(seed?: number): SanityTaskSpec;
 export declare function generateNeedle16kTask(seed?: number): SanityTaskSpec;

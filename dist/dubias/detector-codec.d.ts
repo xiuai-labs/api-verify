@@ -1,4 +1,4 @@
-import type { PositionalHead } from './positional.ts';
+import type { PositionalHead } from './positional.js';
 export type Vector = readonly number[];
 export type Matrix = readonly Vector[];
 export type Preprocessing = readonly {

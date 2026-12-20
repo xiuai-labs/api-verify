@@ -1,7 +1,7 @@
 import { type ChildProcess } from 'node:child_process';
-import { type DubiasManifest, type SharedDetector } from './dubias/index.ts';
-import { type ParsedCompletion } from './sse.ts';
-import type { CircuitBreakInfo, FingerprintChallenge, LayerSelection, VerifyProgressEvent, VerifyReport } from './types.ts';
+import { type DubiasManifest, type SharedDetector } from './dubias/index.js';
+import { type ParsedCompletion } from './sse.js';
+import type { CircuitBreakInfo, FingerprintChallenge, LayerSelection, VerifyProgressEvent, VerifyReport } from './types.js';
 export declare const DEFAULT_MAX_MESSAGES_REQUESTS_PER_RUN = 5;
 export declare const DEFAULT_MAX_CONSECUTIVE_ZERO_OUTPUT = 2;
 export declare const DEFAULT_CC_L4_RETRY_DELAY_MS = 5000;

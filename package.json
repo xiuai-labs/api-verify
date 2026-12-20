@@ -2,9 +2,22 @@
   "name": "@xiuai/api-verify",
   "version": "1.0.0",
   "description": "Open-source multi-layer LLM API authenticity verification engine, CLI, and stateless anti-SSRF CORS proxy worker.",
+  "keywords": [
+    "llm",
+    "api",
+    "verification",
+    "authenticity",
+    "anthropic",
+    "openai",
+    "gemini",
+    "claude-code",
+    "tokenizer",
+    "fingerprint",
+    "cli"
+  ],
   "license": "MIT",
   "author": "XiuAI Team",
-  "homepage": "https://github.com/xiuai-labs/api-verify#readme",
+  "homepage": "https://xiu.ai/verify",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/xiuai-labs/api-verify.git"
@@ -12,37 +25,54 @@
   "bugs": {
     "url": "https://github.com/xiuai-labs/api-verify/issues"
   },
+  "publishConfig": {
+    "access": "public"
+  },
   "type": "module",
   "engines": {
     "node": ">=20.0.0"
   },
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
   "bin": {
     "api-verify": "./bin/cli.mjs"
   },
   "exports": {
-    ".": "./src/index.ts",
-    "./claude-code": "./src/claude-code-runner.ts",
-    "./dubias": "./src/dubias/index.ts",
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./claude-code": {
+      "types": "./dist/claude-code-runner.d.ts",
+      "default": "./dist/claude-code-runner.js"
+    },
+    "./dubias": {
+      "types": "./dist/dubias/index.d.ts",
+      "default": "./dist/dubias/index.js"
+    },
     "./worker": {
       "types": "./worker/proxy.d.ts",
       "default": "./worker/proxy.js"
     },
     "./data/dubias-manifest.json": "./data/dubias-manifest.json",
-    "./data/tokenizer-bank.json": "./data/tokenizer-bank.json"
+    "./data/tokenizer-bank.json": "./data/tokenizer-bank.json",
+    "./package.json": "./package.json"
   },
   "files": [
     "LICENSE",
     "THIRD_PARTY_NOTICES.md",
     "README.md",
-    "bin",
-    "data",
+    "bin/cli.mjs",
+    "data/dubias-manifest.json",
+    "data/shared-detector.bin.gz",
+    "data/tokenizer-bank.json",
     "dist",
-    "scripts",
-    "src",
-    "worker"
+    "worker/proxy.js",
+    "worker/proxy.d.ts"
   ],
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "node scripts/finalize-dist.mjs clean && tsc -p tsconfig.build.json && node scripts/finalize-dist.mjs rewrite-dts",
+    "prepack": "npm run build",
     "test": "vitest run",
     "typecheck": "tsc --noEmit",
     "privacy-audit": "node scripts/privacy-audit.mjs",

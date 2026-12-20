@@ -1,4 +1,4 @@
-import type { VerifyReport } from './types.ts';
+import type { VerifyReport } from './types.js';
 export type SanitizedReportExport = {
     readonly report: VerifyReport;
     readonly sha256: string;

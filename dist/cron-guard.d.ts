@@ -1,5 +1,5 @@
-import type { DubiasManifest } from './dubias/index.ts';
-import type { ApiProtocol, AttestationModelRecord, AttestationTrackRecord, CircuitBreakInfo, ClientTrack, PublicAttestationSnapshot } from './types.ts';
+import type { DubiasManifest } from './dubias/index.js';
+import type { ApiProtocol, AttestationModelRecord, AttestationTrackRecord, CircuitBreakInfo, ClientTrack, PublicAttestationSnapshot } from './types.js';
 export declare const DEFAULT_INTER_MODEL_DELAY_MS = 4500;
 export declare const DEFAULT_INTER_MODEL_JITTER_MS = 3500;
 export declare const DEFAULT_CLAUDE_DELAY_MS = 18000;

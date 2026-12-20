@@ -1,4 +1,4 @@
-import type { Layer1Result, Layer2Result, TokenizerClassScore, TokenizerObservation, TokenizerVerdictSummary, VerifyTargetConfig, VerifyTransport } from './types.ts';
+import type { Layer1Result, Layer2Result, TokenizerClassScore, TokenizerObservation, TokenizerVerdictSummary, VerifyTargetConfig, VerifyTransport } from './types.js';
 export type TokenizerProbeDef = {
     readonly id: string;
     readonly category: string;

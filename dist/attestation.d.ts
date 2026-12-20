@@ -1,5 +1,5 @@
-import { type DubiasManifest } from './dubias/index.ts';
-import type { ApiProtocol, AttestationModelRecord, AttestationProviderGroup, AttestationTrackRecord, CheckStatus, ClientTrack, LayerSelection, PublicAttestationSnapshot, VerifyReport } from './types.ts';
+import { type DubiasManifest } from './dubias/index.js';
+import type { ApiProtocol, AttestationModelRecord, AttestationProviderGroup, AttestationTrackRecord, CheckStatus, ClientTrack, LayerSelection, PublicAttestationSnapshot, VerifyReport } from './types.js';
 export declare const ATTESTATION_SCHEMA: "xiuai-public-attestation-v1";
 export declare function attestationLayersForTarget(_protocol: ApiProtocol, model: string, options?: {
     readonly withEc2?: boolean;

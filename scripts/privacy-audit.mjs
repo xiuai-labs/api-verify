@@ -62,9 +62,67 @@ function runAudit() {
   }
 
   const pkg = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8'))
+  if (pkg.name !== '@xiuai/api-verify') {
+    failures.push(`package.json name must be "@xiuai/api-verify", got ${JSON.stringify(pkg.name)}`)
+  }
+  if (
+    typeof pkg.version !== 'string' ||
+    !/^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$/u.test(pkg.version)
+  ) {
+    failures.push(`package.json version must be valid semver, got ${JSON.stringify(pkg.version)}`)
+  }
   if (pkg.license !== 'MIT') failures.push(`package.json license must be MIT, got ${pkg.license}`)
   if (pkg.author !== 'XiuAI Team') {
     failures.push(`package.json author must be "XiuAI Team", got ${JSON.stringify(pkg.author)}`)
+  }
+  if (pkg.homepage !== 'https://xiu.ai/verify') {
+    failures.push(
+      `package.json homepage must be "https://xiu.ai/verify", got ${JSON.stringify(pkg.homepage)}`,
+    )
+  }
+  if (pkg.repository?.url !== 'git+https://github.com/xiuai-labs/api-verify.git') {
+    failures.push(
+      `package.json repository.url must point to xiuai-labs/api-verify, got ${JSON.stringify(pkg.repository?.url)}`,
+    )
+  }
+  if (pkg.bugs?.url !== 'https://github.com/xiuai-labs/api-verify/issues') {
+    failures.push(
+      `package.json bugs.url must point to xiuai-labs/api-verify/issues, got ${JSON.stringify(pkg.bugs?.url)}`,
+    )
+  }
+  if (pkg.publishConfig?.access !== 'public') {
+    failures.push(
+      `package.json publishConfig.access must be "public", got ${JSON.stringify(pkg.publishConfig?.access)}`,
+    )
+  }
+  if (pkg.main !== './dist/index.js' || pkg.types !== './dist/index.d.ts') {
+    failures.push(
+      `package.json main/types must point to ./dist/index.js and ./dist/index.d.ts, got main=${JSON.stringify(pkg.main)} types=${JSON.stringify(pkg.types)}`,
+    )
+  }
+  const collectExportTargets = (value) => {
+    if (typeof value === 'string') return [value]
+    if (value && typeof value === 'object') {
+      return Object.values(value).flatMap((child) => collectExportTargets(child))
+    }
+    return []
+  }
+  for (const target of collectExportTargets(pkg.exports)) {
+    if (target.endsWith('.ts') && !target.endsWith('.d.ts')) {
+      failures.push(`package.json exports must not point to TypeScript source: ${target}`)
+    }
+  }
+  const filesList = Array.isArray(pkg.files) ? pkg.files : []
+  for (const entry of filesList) {
+    if (
+      entry === 'src' ||
+      entry.startsWith('src/') ||
+      entry === 'scripts' ||
+      entry.startsWith('scripts/') ||
+      /\.test\./u.test(entry)
+    ) {
+      failures.push(`package.json files whitelist must exclude non-runtime path: ${entry}`)
+    }
   }
   const deps = Object.keys(pkg.dependencies ?? {})
   if (deps.length > 0) {

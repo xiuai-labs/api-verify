@@ -5600,3 +5600,102 @@ describe('Attestation cron publish quality guard, Claude throttling & lane circu
     }
   })
 })
+
+describe('CLI metadata flags & dist declaration postprocessing', () => {
+  const stripFlags = process.allowedNodeEnvironmentFlags.has('--experimental-strip-types')
+    ? ['--no-experimental-strip-types']
+    : []
+
+  const runNodeScript = (args: readonly string[]) =>
+    new Promise<{
+      readonly exitCode: number | null
+      readonly stdout: string
+      readonly stderr: string
+    }>((resolveRun, rejectRun) => {
+      const child = spawn(process.execPath, [...stripFlags, ...args], {
+        cwd: PACKAGE_ROOT,
+        stdio: ['ignore', 'pipe', 'pipe'],
+      })
+      let stdout = ''
+      let stderr = ''
+      child.stdout.on('data', (chunk: Buffer | string) => {
+        stdout += String(chunk)
+      })
+      child.stderr.on('data', (chunk: Buffer | string) => {
+        stderr += String(chunk)
+      })
+      child.on('error', rejectRun)
+      child.on('close', (code) => {
+        resolveRun({ exitCode: code, stdout, stderr })
+      })
+    })
+
+  it('prints package version and usage help with exit code 0 without TS stripping', async () => {
+    const cliPath = join(PACKAGE_ROOT, 'bin/cli.mjs')
+    const pkg = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8')) as {
+      readonly name: string
+      readonly version: string
+      readonly homepage: string
+    }
+
+    const versionRes = await runNodeScript([cliPath, '--version'])
+    expect(versionRes.exitCode).toBe(0)
+    expect(versionRes.stderr).toBe('')
+    expect(versionRes.stdout.trim()).toBe(`${pkg.name} ${pkg.version}`)
+
+    const shortVersionRes = await runNodeScript([cliPath, '-v'])
+    expect(shortVersionRes.exitCode).toBe(0)
+    expect(shortVersionRes.stdout.trim()).toBe(`${pkg.name} ${pkg.version}`)
+
+    const helpRes = await runNodeScript([cliPath, '--help'])
+    expect(helpRes.exitCode).toBe(0)
+    expect(helpRes.stderr).toBe('')
+    expect(helpRes.stdout).toContain(`${pkg.name} v${pkg.version}`)
+    expect(helpRes.stdout).toContain('https://github.com/xiuai-labs/api-verify')
+    expect(helpRes.stdout).toContain(pkg.homepage)
+    expect(helpRes.stdout).toContain('--version')
+    expect(helpRes.stdout).toContain('--help')
+  })
+
+  it('rewrites relative .ts specifiers in generated .d.ts files to .js and cleans target dir', async () => {
+    const tempDir = await mkdtemp(join(tmpdir(), 'api-verify-finalize-dts-'))
+    const scriptPath = join(PACKAGE_ROOT, 'scripts/finalize-dist.mjs')
+    try {
+      const sampleFile = join(tempDir, 'index.d.ts')
+      await writeFile(
+        sampleFile,
+        [
+          "export * from './attestation.ts';",
+          "import type { Foo } from '../types.ts';",
+          "export type Lazy = import('./runner.ts').Runner;",
+          "import type { AlreadyDts } from './keep.d.ts';",
+          "import type { External } from 'external-pkg/mod.ts';",
+          '',
+        ].join('\n'),
+        'utf8',
+      )
+
+      const rewriteRes = await runNodeScript([scriptPath, 'rewrite-dts', tempDir])
+      expect(rewriteRes.exitCode).toBe(0)
+      expect(rewriteRes.stderr).toBe('')
+
+      const rewritten = await readFile(sampleFile, 'utf8')
+      expect(rewritten).toBe(
+        [
+          "export * from './attestation.js';",
+          "import type { Foo } from '../types.js';",
+          "export type Lazy = import('./runner.js').Runner;",
+          "import type { AlreadyDts } from './keep.d.ts';",
+          "import type { External } from 'external-pkg/mod.ts';",
+          '',
+        ].join('\n'),
+      )
+
+      const cleanRes = await runNodeScript([scriptPath, 'clean', tempDir])
+      expect(cleanRes.exitCode).toBe(0)
+      await expect(readFile(sampleFile, 'utf8')).rejects.toThrow()
+    } finally {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {})
+    }
+  })
+})

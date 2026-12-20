@@ -1,5 +1,5 @@
-import { type AnthropicContentBlock } from './sse.ts';
-import type { CheckItemResult, CheckStatus, Layer1Result, ProtocolObservation, VerifyTargetConfig, VerifyTransport } from './types.ts';
+import { type AnthropicContentBlock } from './sse.js';
+import type { CheckItemResult, CheckStatus, Layer1Result, ProtocolObservation, VerifyTargetConfig, VerifyTransport } from './types.js';
 export declare function decodeGeminiResponseIdTimestamp(responseId: string): {
     readonly unixSeconds: number;
     readonly iso: string;

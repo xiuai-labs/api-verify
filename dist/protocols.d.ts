@@ -1,4 +1,4 @@
-import type { ApiProtocol, ModelSupportResult, SupportedModelFamily, VerifyTargetConfig, VerifyTransport, VerifyTransportRequest } from './types.ts';
+import type { ApiProtocol, ModelSupportResult, SupportedModelFamily, VerifyTargetConfig, VerifyTransport, VerifyTransportRequest } from './types.js';
 export declare const DEFAULT_TIMEOUT_MS = 180000;
 export declare const ANTHROPIC_VERSION = "2023-06-01";
 export declare function isFlagshipModel(modelId: string): boolean;

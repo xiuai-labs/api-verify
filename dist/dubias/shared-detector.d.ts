@@ -1,5 +1,5 @@
-import type { FingerprintCandidate, SequenceShapeReport } from '../types.ts';
-import type { DubiasBankModelMeta, Matrix, SharedDetector, Vector } from './detector-codec.ts';
+import type { FingerprintCandidate, SequenceShapeReport } from '../types.js';
+import type { DubiasBankModelMeta, Matrix, SharedDetector, Vector } from './detector-codec.js';
 export declare function supportsSharedDetector(builtAt: string, models: readonly DubiasBankModelMeta[], artifact: SharedDetector): boolean;
 export declare function rankingTemperature(artifact: SharedDetector): number | undefined;
 export declare function calibrateRanking(ranking: Vector, artifact: SharedDetector): number[] | null;

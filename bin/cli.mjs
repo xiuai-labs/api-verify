@@ -1,11 +1,17 @@
 #!/usr/bin/env node
-import { existsSync } from 'node:fs'
+import { existsSync, readFileSync } from 'node:fs'
 import { readFile, writeFile } from 'node:fs/promises'
 import { dirname, join, resolve } from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import { parseArgs } from 'node:util'
 
 const PACKAGE_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..')
+const PACKAGE_META = JSON.parse(readFileSync(join(PACKAGE_ROOT, 'package.json'), 'utf8'))
+const REPO_URL =
+  typeof PACKAGE_META.repository?.url === 'string'
+    ? PACKAGE_META.repository.url.replace(/^git\+/u, '').replace(/\.git$/u, '')
+    : 'https://github.com/xiuai-labs/api-verify'
+const HOMEPAGE_URL = PACKAGE_META.homepage || 'https://xiu.ai/verify'
 const DATA_DIR = join(PACKAGE_ROOT, 'data')
 const DIST_INDEX = join(PACKAGE_ROOT, 'dist', 'index.js')
 const DIST_CLAUDE_CODE = join(PACKAGE_ROOT, 'dist', 'claude-code-runner.js')
@@ -28,6 +34,9 @@ async function loadVerifyModules() {
 function printUsage() {
   process.stdout.write(
     [
+      `${PACKAGE_META.name} v${PACKAGE_META.version}`,
+      `Repository: ${REPO_URL} | Homepage: ${HOMEPAGE_URL}`,
+      '',
       'Usage: api-verify --base-url <url> --protocol <anthropic|openai-responses|openai-chat|gemini> --model <id>',
       '       api-verify --via-claude-code --base-url <url> --model <claude-model-id>',
       '',
@@ -49,7 +58,8 @@ function printUsage() {
       '  --needle-16k              Enable Layer 4 16K long-context needle retrieval check',
       '  --json                    Print sanitized JSON report + SHA-256 to stdout',
       '  --out <path>              Write sanitized JSON report to file',
-      '  --help                    Show this help',
+      '  -v, --version             Show package version',
+      '  -h, --help                Show this help',
       '',
     ].join('\n'),
   )
@@ -88,9 +98,15 @@ async function main() {
       'needle-16k': { type: 'boolean', default: false },
       json: { type: 'boolean', default: false },
       out: { type: 'string' },
-      help: { type: 'boolean', default: false },
+      version: { type: 'boolean', short: 'v', default: false },
+      help: { type: 'boolean', short: 'h', default: false },
     },
   })
+
+  if (values.version) {
+    process.stdout.write(`${PACKAGE_META.name} ${PACKAGE_META.version}\n`)
+    return
+  }
 
   if (values.help) {
     printUsage()
