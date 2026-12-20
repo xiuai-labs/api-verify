@@ -5,7 +5,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildChallengeSet, matchModelInLibrary, } from "./dubias/index.js";
 import { deriveLayer1AuthenticityStatus, deriveProtocolObservation } from "./layer1-protocol.js";
-import { analyzeSampleReply, DEFAULT_L3_SAMPLE_RETRY_DELAY_MS, evaluateFingerprintSamples, extractBaselineMeta, shouldCollectSecondFingerprintRound, } from "./layer3-fingerprint.js";
+import { analyzeSampleReply, buildReplacementChallenge, DEFAULT_L3_SAMPLE_RETRIES, DEFAULT_L3_SAMPLE_RETRY_DELAY_MS, evaluateFingerprintSamples, extractBaselineMeta, shouldCollectSecondFingerprintRound, } from "./layer3-fingerprint.js";
 import { extractJsonAnswer, generateBoundaryCodeTask, generateNeedle16kTask, generateStateMachineTask, gradeSanityTask, } from "./layer4-sanity.js";
 import { DEFAULT_TIMEOUT_MS, isCrossFamilyModelMismatch, isFlagshipModel, normalizeModelId, sleepWithSignal, } from "./protocols.js";
 import { CircuitBreakError, computeJitterMetrics, inspectHttpFailure, readProtocolResponse, redactSecret, } from "./sse.js";
@@ -949,9 +949,13 @@ export async function runClaudeCodeVerificationSuite(options) {
                 });
             }
             else {
-                const maxRetries = Math.max(0, options.sampleRetries ?? 1);
+                const maxRetries = Math.max(0, options.sampleRetries ?? DEFAULT_L3_SAMPLE_RETRIES);
                 const retryDelayMs = options.sampleRetryDelayMs ?? DEFAULT_L3_SAMPLE_RETRY_DELAY_MS;
+                const usedLengths = [];
                 const collectCcRound = async (roundChallenges, roundNumber) => {
+                    for (const challenge of roundChallenges) {
+                        usedLengths.push(challenge.expectedCount);
+                    }
                     const out = [];
                     for (let i = 0; i < roundChallenges.length; i += 1) {
                         const challenge = roundChallenges[i];
@@ -965,12 +969,12 @@ export async function runClaudeCodeVerificationSuite(options) {
                             completed: i,
                             total: roundChallenges.length,
                         });
-                        const runOnce = async () => {
+                        const runOnce = async (activeChallenge) => {
                             try {
                                 const inv = await runSingleClaudeCliPrompt({
                                     claudeCliPath,
                                     model: options.model,
-                                    prompt: challenge.prompt,
+                                    prompt: activeChallenge.prompt,
                                     proxy,
                                     apiKey: options.apiKey,
                                     timeoutMs,
@@ -982,7 +986,7 @@ export async function runClaudeCodeVerificationSuite(options) {
                                 const errNote = inv.exitCode !== 0 && !replyText.trim()
                                     ? inv.exchange?.errorText || inv.stderr || `exit ${inv.exitCode}`
                                     : undefined;
-                                return analyzeSampleReply(challenge, replyText, false, errNote);
+                                return analyzeSampleReply(activeChallenge, replyText, false, errNote);
                             }
                             catch (error) {
                                 if (error instanceof CircuitBreakError)
@@ -990,13 +994,20 @@ export async function runClaudeCodeVerificationSuite(options) {
                                 if (options.signal?.aborted)
                                     throw error;
                                 const msg = redactSecret(error instanceof Error ? error.message : String(error), options.apiKey);
-                                return analyzeSampleReply(challenge, '', false, msg);
+                                return analyzeSampleReply(activeChallenge, '', false, msg);
                             }
                         };
-                        let sample = await runOnce();
+                        let activeChallenge = challenge;
+                        const usedLanguages = [challenge.language];
+                        let sample = await runOnce(activeChallenge);
                         for (let retry = 0; retry < maxRetries && !sample.accepted; retry += 1) {
                             await sleepWithSignal(retryDelayMs, options.signal);
-                            const retried = await runOnce();
+                            activeChallenge = buildReplacementChallenge(activeChallenge, usedLengths, {
+                                excludeLanguages: usedLanguages,
+                                englishOnly: false,
+                            });
+                            usedLanguages.push(activeChallenge.language);
+                            const retried = await runOnce(activeChallenge);
                             if (retried.accepted || retried.parsedNumbers > sample.parsedNumbers) {
                                 sample = retried;
                             }

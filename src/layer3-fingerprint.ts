@@ -11,6 +11,7 @@ import {
   parseNumbers,
   renderPromptToCanvasPng,
   type SharedDetector,
+  type SharedScoreOutput,
   scoreSharedOutputs,
 } from './dubias/index.ts'
 import {
@@ -152,10 +153,10 @@ export function analyzeSampleReply(
   }
 }
 
-export function evaluateFingerprintSamples(options: {
+export function evaluateScoredFingerprint(options: {
   readonly samples: readonly FingerprintSampleResult[]
+  readonly scored: SharedScoreOutput
   readonly manifest: DubiasManifest
-  readonly detector: SharedDetector
   readonly claimedModel?: string
   readonly manualMode: boolean
   readonly imageMode: boolean
@@ -165,20 +166,21 @@ export function evaluateFingerprintSamples(options: {
   const baseline = extractBaselineMeta(options.manifest)
   const libraryModelIds = options.manifest.models.map((m) => m.id)
   const anomalous = anomalousSamples(options.samples.map((s) => s.text))
-
-  const scored = scoreSharedOutputs(
-    options.samples.map((s) => ({ text: s.text, expectedCount: s.expectedCount })),
-    options.manifest.models,
-    options.manifest.detector.bank_built_at,
-    options.detector,
-  )
+  const { scored } = options
+  const normalizedSequenceShape = scored.sequenceShape
+    ? {
+        ...scored.sequenceShape,
+        looksLikePrng: scored.sequenceShape.looksLikePrng ?? !scored.sequenceShape.modelLike,
+      }
+    : null
+  const looksLikePrng = normalizedSequenceShape?.looksLikePrng === true
 
   const openSetGate = evaluateOpenSetGate({
     claimedModel: options.claimedModel,
     libraryModelIds,
     libraryModels: options.manifest.models,
     candidates: scored.candidates,
-    sequenceShape: scored.sequenceShape,
+    sequenceShape: normalizedSequenceShape,
     usedOutputs: scored.usedOutputs,
     confidenceThreshold: options.confidenceThreshold,
     rivalRatioThreshold: options.rivalRatioThreshold,
@@ -186,20 +188,21 @@ export function evaluateFingerprintSamples(options: {
 
   const checks: CheckItemResult[] = []
 
-  if (scored.sequenceShape) {
+  if (normalizedSequenceShape) {
     checks.push({
       id: 'l3-sequence-shape',
       layer: 'layer3',
       title: 'Sequence-shape anti-PRNG screening',
-      status: scored.sequenceShape.modelLike ? 'pass' : 'fail',
-      summary: scored.sequenceShape.modelLike
-        ? `Human/LLM-like numeric sequence confirmed (lag-1 autocorr=${scored.sequenceShape.autocorrelation}, step<=20=${(scored.sequenceShape.smallStepShare * 100).toFixed(1)}%, lag1-3<=20=${(scored.sequenceShape.nearbyPairShare * 100).toFixed(1)}%).`
-        : `Sequence shape flagged as non-LLM/PRNG (lag-1 autocorr=${scored.sequenceShape.autocorrelation}, step<=20=${(scored.sequenceShape.smallStepShare * 100).toFixed(1)}%).`,
+      status: looksLikePrng ? 'warn' : 'pass',
+      summary: !looksLikePrng
+        ? `Human/LLM-like numeric sequence confirmed (lag-1 autocorr=${normalizedSequenceShape.autocorrelation}, step<=20=${(normalizedSequenceShape.smallStepShare * 100).toFixed(1)}%, lag1-3<=20=${(normalizedSequenceShape.nearbyPairShare * 100).toFixed(1)}%).`
+        : `Sequence shape flagged as non-LLM/PRNG (lag-1 autocorr=${normalizedSequenceShape.autocorrelation}, step<=20=${(normalizedSequenceShape.smallStepShare * 100).toFixed(1)}%).`,
       metrics: {
-        autocorrelation: scored.sequenceShape.autocorrelation,
-        smallStepShare: scored.sequenceShape.smallStepShare,
-        nearbyPairShare: scored.sequenceShape.nearbyPairShare,
-        modelLike: scored.sequenceShape.modelLike,
+        autocorrelation: normalizedSequenceShape.autocorrelation,
+        smallStepShare: normalizedSequenceShape.smallStepShare,
+        nearbyPairShare: normalizedSequenceShape.nearbyPairShare,
+        modelLike: normalizedSequenceShape.modelLike,
+        looksLikePrng,
       },
     })
   }
@@ -218,7 +221,15 @@ export function evaluateFingerprintSamples(options: {
     },
   })
 
+  const top1 = scored.candidates[0]
+  const hasDistributionAnomaly = anomalous.length > 0
+  const exactClaimedTop1 =
+    openSetGate.matchedLibraryModel !== null &&
+    top1 !== undefined &&
+    top1.model === openSetGate.matchedLibraryModel
+
   let attributionStatus: CheckStatus = 'warn'
+  let attributionSummary = openSetGate.reason
   if (openSetGate.decision === 'accepted') {
     if (openSetGate.matchedLibraryModel && openSetGate.acceptedModel) {
       attributionStatus =
@@ -228,8 +239,33 @@ export function evaluateFingerprintSamples(options: {
     }
   } else if (openSetGate.decision === 'rejected_out_of_library') {
     attributionStatus = 'skip'
-  } else if (openSetGate.decision === 'rejected_non_model_sequence') {
-    attributionStatus = 'fail'
+  } else if (openSetGate.decision === 'rejected_non_model_sequence' || looksLikePrng) {
+    attributionStatus = 'warn'
+  } else if (openSetGate.decision === 'rejected_low_confidence') {
+    const thresholdPct = (openSetGate.confidenceThreshold * 100).toFixed(0)
+    const top1Pct =
+      openSetGate.top1Probability !== null
+        ? `${(openSetGate.top1Probability * 100).toFixed(1)}%`
+        : 'n/a'
+    if (!hasDistributionAnomaly && !looksLikePrng && exactClaimedTop1 && top1) {
+      attributionStatus = 'skip'
+      attributionSummary = `Top-1 matches claimed model ${top1.displayName ?? top1.model} at ${top1Pct}, below the ${thresholdPct}% strong-attribution threshold; recorded as neutral reference.`
+    } else {
+      attributionStatus = 'warn'
+      if (top1) {
+        const candidateLabel = top1.displayName ?? top1.model
+        attributionSummary = exactClaimedTop1
+          ? `Top-1 is ${candidateLabel} at ${top1Pct} (below the ${thresholdPct}% threshold), with sample distribution anomaly (min >= ${ANOMALOUS_MINIMUM}).`
+          : `Low confidence (${top1Pct} < ${thresholdPct}% threshold); top-1 candidate points to ${candidateLabel}.`
+      }
+    }
+  } else if (openSetGate.decision === 'insufficient_samples') {
+    if (!hasDistributionAnomaly) {
+      attributionStatus = 'skip'
+      attributionSummary = `${openSetGate.reason} No cross-model deviation detected; recorded as neutral reference.`
+    } else {
+      attributionStatus = 'warn'
+    }
   } else {
     attributionStatus = 'warn'
   }
@@ -239,7 +275,7 @@ export function evaluateFingerprintSamples(options: {
     layer: 'layer3',
     title: 'Dubias 84-model fingerprint + ModelTrace open-set gate',
     status: attributionStatus,
-    summary: openSetGate.reason,
+    summary: attributionSummary,
     metrics: {
       decision: openSetGate.decision,
       acceptedModel: openSetGate.acceptedModel ?? 'withheld',
@@ -256,10 +292,10 @@ export function evaluateFingerprintSamples(options: {
   const overallStatus: CheckStatus =
     attributionStatus === 'fail' || checks.some((c) => c.status === 'fail')
       ? 'fail'
-      : attributionStatus === 'skip'
-        ? 'skip'
-        : checks.some((c) => c.status === 'warn')
-          ? 'warn'
+      : attributionStatus === 'warn' || checks.some((c) => c.status === 'warn')
+        ? 'warn'
+        : attributionStatus === 'skip'
+          ? 'skip'
           : 'pass'
 
   return {
@@ -268,12 +304,41 @@ export function evaluateFingerprintSamples(options: {
     imageMode: options.imageMode,
     baseline,
     samples: options.samples,
-    sequenceShape: scored.sequenceShape,
+    sequenceShape: normalizedSequenceShape,
     anomalousSampleIndexes: anomalous,
     topCandidates: scored.candidates.slice(0, 8),
     openSetGate,
     checks,
   }
+}
+
+export function evaluateFingerprintSamples(options: {
+  readonly samples: readonly FingerprintSampleResult[]
+  readonly manifest: DubiasManifest
+  readonly detector: SharedDetector
+  readonly claimedModel?: string
+  readonly manualMode: boolean
+  readonly imageMode: boolean
+  readonly confidenceThreshold?: number
+  readonly rivalRatioThreshold?: number
+}): Layer3Result {
+  const scored = scoreSharedOutputs(
+    options.samples.map((s) => ({ text: s.text, expectedCount: s.expectedCount })),
+    options.manifest.models,
+    options.manifest.detector.bank_built_at,
+    options.detector,
+  )
+
+  return evaluateScoredFingerprint({
+    samples: options.samples,
+    scored,
+    manifest: options.manifest,
+    claimedModel: options.claimedModel,
+    manualMode: options.manualMode,
+    imageMode: options.imageMode,
+    confidenceThreshold: options.confidenceThreshold,
+    rivalRatioThreshold: options.rivalRatioThreshold,
+  })
 }
 
 export async function runSingleFingerprintChallenge(
@@ -326,27 +391,34 @@ export async function runSingleFingerprintChallenge(
   }
 }
 
+export const DEFAULT_L3_SAMPLE_RETRIES = 2
 export const DEFAULT_L3_SAMPLE_RETRY_DELAY_MS = 1500
 export const DEFAULT_L3_ANOMALY_RETRIES = 1
 
-function buildReplacementChallenge(
+export function buildReplacementChallenge(
   original: FingerprintChallenge,
   usedLengths: number[],
   options: {
     readonly language?: ChallengeLanguage
+    readonly excludeLanguages?: readonly ChallengeLanguage[]
     readonly englishOnly: boolean
   },
 ): FingerprintChallenge {
-  const excluded = [...usedLengths, original.expectedCount]
+  const excludedLengths = [...usedLengths, original.expectedCount]
+  const excludedLanguages = options.language
+    ? undefined
+    : (options.excludeLanguages ?? [original.language])
   let replacement = buildSingleChallenge(original.index, {
     language: options.language,
-    excludeLengths: excluded,
+    excludeLanguages: excludedLanguages,
+    excludeLengths: excludedLengths,
     englishOnly: options.englishOnly,
   })
   for (let attempt = 0; attempt < 4 && replacement.prompt === original.prompt; attempt += 1) {
     replacement = buildSingleChallenge(original.index, {
       language: options.language,
-      excludeLengths: [...excluded, replacement.expectedCount],
+      excludeLanguages: excludedLanguages,
+      excludeLengths: [...excludedLengths, replacement.expectedCount],
       englishOnly: options.englishOnly,
     })
   }
@@ -416,7 +488,7 @@ export async function runLayer3Fingerprint(
     })
   }
 
-  const maxRetries = Math.max(0, options.sampleRetries ?? 1)
+  const maxRetries = Math.max(0, options.sampleRetries ?? DEFAULT_L3_SAMPLE_RETRIES)
   const retryDelayMs = options.sampleRetryDelayMs ?? DEFAULT_L3_SAMPLE_RETRY_DELAY_MS
   const maxAnomalyRetries = Math.max(0, options.anomalyRetries ?? DEFAULT_L3_ANOMALY_RETRIES)
   const maxRounds = Math.max(1, options.maxRounds ?? 2)
@@ -444,19 +516,26 @@ export async function runLayer3Fingerprint(
         i,
         roundChallenges.length,
       )
-      let result = await runSingleFingerprintChallenge(config, transport, challenge, {
+      let activeChallenge = challenge
+      const usedLanguages: ChallengeLanguage[] = [challenge.language]
+      let result = await runSingleFingerprintChallenge(config, transport, activeChallenge, {
         imageMode: options.imageMode,
         imageRenderer: options.imageRenderer,
         signal: options.signal,
       })
       for (let retry = 0; retry < maxRetries && !result.accepted; retry += 1) {
         await sleepWithSignal(retryDelayMs, options.signal)
+        activeChallenge = buildReplacementChallenge(activeChallenge, usedLengths, {
+          excludeLanguages: englishOnly ? undefined : usedLanguages,
+          englishOnly,
+        })
+        usedLanguages.push(activeChallenge.language)
         options.onStep?.(
           `Retrying ${prefix.toLowerCase()} ${i + 1}/${roundChallenges.length} (attempt ${retry + 2})`,
           i,
           roundChallenges.length,
         )
-        const retried = await runSingleFingerprintChallenge(config, transport, challenge, {
+        const retried = await runSingleFingerprintChallenge(config, transport, activeChallenge, {
           imageMode: options.imageMode,
           imageRenderer: options.imageRenderer,
           signal: options.signal,
@@ -475,10 +554,12 @@ export async function runLayer3Fingerprint(
         if (resampleDelayMs > 0) {
           await sleepWithSignal(resampleDelayMs, options.signal)
         }
-        const replacement = buildReplacementChallenge(challenge, usedLengths, {
+        const replacement = buildReplacementChallenge(activeChallenge, usedLengths, {
           language: options.languages?.[i],
           englishOnly,
         })
+        activeChallenge = replacement
+        usedLanguages.push(replacement.language)
         options.onStep?.(
           `Resampling ${prefix.toLowerCase()} ${i + 1}/${roundChallenges.length} (min >= ${ANOMALOUS_MINIMUM} anomaly)`,
           i,

@@ -44,6 +44,7 @@ import {
   DEFAULT_CLAUDE_JITTER_MS,
   DEFAULT_INTER_MODEL_DELAY_MS,
   DEFAULT_INTER_MODEL_JITTER_MS,
+  DEFAULT_L3_SAMPLE_RETRIES,
   DEFAULT_TIMEOUT_MS,
   DEFAULT_TRANSIENT_RETRY_COOLDOWN_MS,
   type DubiasManifest,
@@ -53,6 +54,7 @@ import {
   evaluateFingerprintSamples,
   evaluateOpenSetGate,
   evaluatePublishQualityGuard,
+  evaluateScoredFingerprint,
   extractJsonAnswer,
   generateBoundaryCodeTask,
   generateNeedle16kTask,
@@ -1940,6 +1942,386 @@ describe('Layer 3: Dubias 84-model binary detector, anti-PRNG, image mode & Mode
       ),
     ).rejects.toMatchObject({ name: 'CircuitBreakError' })
     expect(breakerCalls).toBe(2)
+  })
+
+  it('defaults Layer 3 format retries to 2 with fresh length/language templates and aborts immediately on CircuitBreakError', async () => {
+    expect(DEFAULT_L3_SAMPLE_RETRIES).toBe(2)
+    const { detector } = await decodeCompressedDetector(
+      detectorGz,
+      manifest.detector.detector_sha256,
+    )
+    const challenges = buildChallengeSet({ languages: ['zh', 'en', 'ja'] })
+    const extractPromptText = (body: Record<string, unknown> | undefined): string => {
+      const input = body?.input as { content?: string }[] | undefined
+      return typeof input?.[0]?.content === 'string' ? input[0].content : ''
+    }
+
+    const seenPrompts: string[] = []
+    let calls = 0
+    const twoRetryRecoveryTransport: VerifyTransport = async (req) => {
+      calls += 1
+      seenPrompts.push(extractPromptText(req.body))
+      const replyText = calls <= 2 ? '11, 22, 33' : buildLlmLikeNumbers(410 + calls * 29, 320)
+      return sseResponse([
+        `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: replyText })}`,
+        `data: ${JSON.stringify({
+          type: 'response.completed',
+          response: {
+            id: `resp_l3_retry2_${calls}`,
+            model: 'gpt-5.6-luna',
+            status: 'completed',
+            output: [{ type: 'message', content: [{ type: 'output_text', text: replyText }] }],
+          },
+        })}`,
+      ])
+    }
+
+    const recovered = await runLayer3Fingerprint(
+      {
+        baseUrl: 'https://router-api.xiu.ai',
+        apiKey: 'test-key-1234',
+        protocol: 'openai-responses',
+        model: 'gpt-5.6-luna',
+      },
+      twoRetryRecoveryTransport,
+      {
+        manifest,
+        detector,
+        imageMode: false,
+        challenges,
+        sampleRetryDelayMs: 0,
+        maxRounds: 1,
+      },
+    )
+    expect(calls).toBe(5)
+    expect(recovered.samples.every((s) => s.accepted)).toBe(true)
+    expect(seenPrompts[1]).not.toBe(seenPrompts[0])
+    expect(seenPrompts[2]).not.toBe(seenPrompts[0])
+    expect(seenPrompts[2]).not.toBe(seenPrompts[1])
+    expect(recovered.samples[0]?.expectedCount).not.toBe(challenges[0]?.expectedCount)
+    expect(recovered.samples[0]?.language).not.toBe(challenges[0]?.language)
+
+    let breakerCalls = 0
+    const breakerDuringRetryTransport: VerifyTransport = async () => {
+      breakerCalls += 1
+      if (breakerCalls === 1) {
+        return sseResponse([
+          `data: ${JSON.stringify({ type: 'response.output_text.delta', delta: '1, 2, 3' })}`,
+          `data: ${JSON.stringify({
+            type: 'response.completed',
+            response: {
+              id: 'resp_l3_fmt_fail_1',
+              model: 'gpt-5.6-luna',
+              status: 'completed',
+              output: [{ type: 'message', content: [{ type: 'output_text', text: '1, 2, 3' }] }],
+            },
+          })}`,
+        ])
+      }
+      return new Response(JSON.stringify({ error: { message: 'banned' } }), {
+        status: 403,
+        headers: { 'content-type': 'application/json', 'x-xiu-ban-scope': 'model_family' },
+      })
+    }
+
+    await expect(
+      runLayer3Fingerprint(
+        {
+          baseUrl: 'https://router-api.xiu.ai',
+          apiKey: 'test-key-1234',
+          protocol: 'openai-responses',
+          model: 'gpt-5.6-luna',
+        },
+        breakerDuringRetryTransport,
+        {
+          manifest,
+          detector,
+          imageMode: false,
+          challenges,
+          sampleRetryDelayMs: 0,
+          maxRounds: 1,
+        },
+      ),
+    ).rejects.toMatchObject({ name: 'CircuitBreakError' })
+    expect(breakerCalls).toBe(2)
+  })
+
+  it('separates neutral statistical gray zones (skip) from cross-family low-confidence (warn), PRNG (warn), and high-confidence mismatch (fail)', async () => {
+    const { detector } = await decodeCompressedDetector(
+      detectorGz,
+      manifest.detector.detector_sha256,
+    )
+    const challenges = buildChallengeSet({ languages: ['zh', 'en', 'ja'] })
+    const cleanSamples = challenges.map((c, idx) => ({
+      index: idx,
+      language: c.language,
+      expectedCount: c.expectedCount,
+      prompt: c.prompt,
+      text: buildLlmLikeNumbers(120 + idx * 23, c.expectedCount),
+      parsedNumbers: c.expectedCount,
+      minimumNumbers: Math.ceil(c.expectedCount * 0.55),
+      accepted: true,
+      minValue: 1,
+      distributionAnomaly: false,
+      rawOutOfRangeCount: 0,
+      usedImageMode: false,
+    }))
+    const healthyShape = {
+      autocorrelation: -0.34,
+      smallStepShare: 0.03,
+      nearbyPairShare: 0.06,
+      modelLike: true,
+      looksLikePrng: false,
+    }
+
+    const sameFamilyLowConf = evaluateScoredFingerprint({
+      samples: cleanSamples,
+      scored: {
+        decision: 'scored',
+        sequenceShape: healthyShape,
+        usedOutputs: 3,
+        candidates: [
+          {
+            model: 'gemini-4-hydrogen',
+            displayName: 'gemini-4-hydrogen',
+            family: 'gemini',
+            familyName: 'Gemini',
+            score: 2.4,
+            probability: 0.666,
+          },
+          {
+            model: 'gemini-4-carbon',
+            displayName: 'gemini-4-carbon',
+            family: 'gemini',
+            familyName: 'Gemini',
+            score: 1.8,
+            probability: 0.214,
+          },
+          {
+            model: 'gemini-4-neon',
+            displayName: 'gemini-4-neon',
+            family: 'gemini',
+            familyName: 'Gemini',
+            score: 1.1,
+            probability: 0.12,
+          },
+        ],
+      },
+      manifest,
+      claimedModel: 'gemini-4-hydrogen',
+      manualMode: false,
+      imageMode: false,
+    })
+    expect(sameFamilyLowConf.status).toBe('skip')
+    expect(sameFamilyLowConf.openSetGate.decision).toBe('rejected_low_confidence')
+    expect(sameFamilyLowConf.openSetGate.top1Probability).toBe(0.666)
+    expect(sameFamilyLowConf.topCandidates).toHaveLength(3)
+    expect(sameFamilyLowConf.checks.find((c) => c.id === 'l3-open-set-attribution')?.status).toBe(
+      'skip',
+    )
+    expect(sameFamilyLowConf.checks.find((c) => c.id === 'l3-open-set-attribution')?.summary).toBe(
+      'Top-1 matches claimed model gemini-4-hydrogen at 66.6%, below the 75% strong-attribution threshold; recorded as neutral reference.',
+    )
+
+    const sameFamilyDowngradeLowConf = evaluateScoredFingerprint({
+      samples: cleanSamples,
+      scored: {
+        decision: 'scored',
+        sequenceShape: healthyShape,
+        usedOutputs: 3,
+        candidates: [
+          {
+            model: 'claude-haiku-5.5',
+            displayName: 'claude-haiku-5.5',
+            family: 'claude',
+            familyName: 'Claude',
+            score: 2.3,
+            probability: 0.65,
+          },
+          {
+            model: 'claude-opus-5.5',
+            displayName: 'claude-opus-5.5',
+            family: 'claude',
+            familyName: 'Claude',
+            score: 1.7,
+            probability: 0.25,
+          },
+          {
+            model: 'claude-sonnet-5.5',
+            displayName: 'claude-sonnet-5.5',
+            family: 'claude',
+            familyName: 'Claude',
+            score: 1.1,
+            probability: 0.1,
+          },
+        ],
+      },
+      manifest,
+      claimedModel: 'claude-opus-5-5',
+      manualMode: false,
+      imageMode: false,
+    })
+    expect(sameFamilyDowngradeLowConf.status).toBe('warn')
+    expect(sameFamilyDowngradeLowConf.openSetGate.decision).toBe('rejected_low_confidence')
+    expect(
+      sameFamilyDowngradeLowConf.checks.find((c) => c.id === 'l3-open-set-attribution')?.status,
+    ).toBe('warn')
+    expect(
+      sameFamilyDowngradeLowConf.checks.find((c) => c.id === 'l3-open-set-attribution')?.summary,
+    ).toContain('claude-haiku-5.5')
+    expect(
+      sameFamilyDowngradeLowConf.checks.find((c) => c.id === 'l3-open-set-attribution')?.summary,
+    ).toContain('65.0%')
+
+    const crossFamilyLowConf = evaluateScoredFingerprint({
+      samples: cleanSamples,
+      scored: {
+        decision: 'scored',
+        sequenceShape: healthyShape,
+        usedOutputs: 3,
+        candidates: [
+          {
+            model: 'deepseek-v3',
+            displayName: 'deepseek-v3',
+            family: 'deepseek',
+            familyName: 'DeepSeek',
+            score: 2.3,
+            probability: 0.66,
+          },
+          {
+            model: 'claude-sonnet-4.6',
+            displayName: 'claude-sonnet-4.6',
+            family: 'claude',
+            familyName: 'Claude',
+            score: 1.7,
+            probability: 0.22,
+          },
+          {
+            model: 'gpt-6-sol',
+            displayName: 'gpt-6-sol',
+            family: 'gpt',
+            familyName: 'GPT',
+            score: 1.0,
+            probability: 0.12,
+          },
+        ],
+      },
+      manifest,
+      claimedModel: 'claude-sonnet-4-6',
+      manualMode: false,
+      imageMode: false,
+    })
+    expect(crossFamilyLowConf.status).toBe('warn')
+    expect(crossFamilyLowConf.openSetGate.decision).toBe('rejected_low_confidence')
+    expect(crossFamilyLowConf.checks.find((c) => c.id === 'l3-open-set-attribution')?.status).toBe(
+      'warn',
+    )
+    expect(
+      crossFamilyLowConf.checks.find((c) => c.id === 'l3-open-set-attribution')?.summary,
+    ).toContain('deepseek-v3')
+
+    const sortedSeq = Array.from({ length: 300 }, (_, i) => (i % 355) + 1).join(', ')
+    const prngSamples = challenges.map((c, idx) => ({
+      index: idx,
+      language: c.language,
+      expectedCount: c.expectedCount,
+      prompt: c.prompt,
+      text: sortedSeq,
+      parsedNumbers: 300,
+      minimumNumbers: Math.ceil(c.expectedCount * 0.55),
+      accepted: true,
+      minValue: 1,
+      distributionAnomaly: false,
+      rawOutOfRangeCount: 0,
+      usedImageMode: false,
+    }))
+    const prngResult = evaluateFingerprintSamples({
+      samples: prngSamples,
+      manifest,
+      detector,
+      claimedModel: 'claude-sonnet-4-6',
+      manualMode: false,
+      imageMode: false,
+    })
+    expect(prngResult.sequenceShape?.looksLikePrng).toBe(true)
+    expect(prngResult.openSetGate.decision).toBe('rejected_non_model_sequence')
+    expect(prngResult.status).toBe('warn')
+
+    const highConfMismatch = evaluateScoredFingerprint({
+      samples: cleanSamples,
+      scored: {
+        decision: 'scored',
+        sequenceShape: healthyShape,
+        usedOutputs: 3,
+        candidates: [
+          {
+            model: 'gpt-5.6-luna',
+            displayName: 'gpt-5.6-luna',
+            family: 'gpt',
+            familyName: 'GPT',
+            score: 5.4,
+            probability: 0.992,
+          },
+          {
+            model: 'claude-opus-5.5',
+            displayName: 'claude-opus-5.5',
+            family: 'claude',
+            familyName: 'Claude',
+            score: 1.1,
+            probability: 0.008,
+          },
+        ],
+      },
+      manifest,
+      claimedModel: 'claude-opus-5-5',
+      manualMode: false,
+      imageMode: false,
+    })
+    expect(highConfMismatch.status).toBe('fail')
+    expect(highConfMismatch.openSetGate.decision).toBe('accepted')
+    expect(highConfMismatch.openSetGate.acceptedModel).toBe('gpt-5.6-luna')
+
+    const [firstSample, secondSample, thirdSample] = cleanSamples
+    if (!firstSample || !secondSample || !thirdSample) {
+      throw new Error('expected 3 clean samples')
+    }
+    const invalidThirdSample = {
+      ...thirdSample,
+      text: '12, 34',
+      parsedNumbers: 2,
+      accepted: false,
+    }
+    const twoValidSamples = [firstSample, secondSample, invalidThirdSample]
+    const insufficientClean = evaluateFingerprintSamples({
+      samples: twoValidSamples,
+      manifest,
+      detector,
+      claimedModel: 'gpt-5.6-luna',
+      manualMode: false,
+      imageMode: false,
+    })
+    expect(insufficientClean.openSetGate.decision).toBe('insufficient_samples')
+    expect(insufficientClean.status).toBe('skip')
+
+    const insufficientWithUpperBias = evaluateFingerprintSamples({
+      samples: [
+        {
+          ...firstSample,
+          text: Array.from({ length: 300 }, (_, i) => 205 + ((i * 37) % 150)).join(', '),
+          minValue: 205,
+          distributionAnomaly: true,
+        },
+        secondSample,
+        invalidThirdSample,
+      ],
+      manifest,
+      detector,
+      claimedModel: 'gpt-5.6-luna',
+      manualMode: false,
+      imageMode: false,
+    })
+    expect(insufficientWithUpperBias.openSetGate.decision).toBe('insufficient_samples')
+    expect(insufficientWithUpperBias.status).toBe('warn')
   })
 })
 

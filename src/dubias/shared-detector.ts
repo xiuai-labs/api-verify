@@ -219,6 +219,7 @@ export function inspectSequenceShape(numbers: Matrix, hasRerank: boolean): Seque
     smallStepShare: Math.round(smallStepShare * 10000) / 10000,
     nearbyPairShare: Math.round(nearby * 10000) / 10000,
     modelLike,
+    looksLikePrng: !modelLike,
   }
 }
 

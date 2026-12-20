@@ -165,7 +165,9 @@ export function hasSubstantiveFingerprintEvidence(track: AttestationTrackRecord 
   return (
     track.l3FingerprintStatus !== 'skip' ||
     track.l3TopCandidates.length > 0 ||
-    track.l3Decision === 'rejected_out_of_library'
+    track.l3Decision === 'rejected_out_of_library' ||
+    track.l3Decision === 'rejected_low_confidence' ||
+    track.l3Decision === 'insufficient_samples'
   )
 }
 
@@ -417,6 +419,8 @@ export function attestationRecordToVerifyReport(
       source.l3FingerprintStatus !== 'skip' ||
       source.l3TopCandidates.length > 0 ||
       source.l3Decision === 'rejected_out_of_library' ||
+      source.l3Decision === 'rejected_low_confidence' ||
+      source.l3Decision === 'insufficient_samples' ||
       isCcBuiltinL3
         ? {
             status: source.l3FingerprintStatus,
@@ -431,6 +435,7 @@ export function attestationRecordToVerifyReport(
                     smallStepShare: 0,
                     nearbyPairShare: 0,
                     modelLike: source.l3SequenceModelLike,
+                    looksLikePrng: !source.l3SequenceModelLike,
                   }
                 : null,
             anomalousSampleIndexes: [],

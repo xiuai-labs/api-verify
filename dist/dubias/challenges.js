@@ -390,12 +390,17 @@ const DEFAULT_POOL = [
     'it',
     'vi',
 ];
-function normalizeChallengeLanguage(lang) {
-    if (!lang)
-        return choose(DEFAULT_POOL);
-    if (lang === 'zh-hant')
-        return 'zh';
-    return lang;
+function normalizeChallengeLanguage(lang, excludeLanguages) {
+    if (lang) {
+        return lang === 'zh-hant' ? 'zh' : lang;
+    }
+    if (excludeLanguages && excludeLanguages.length > 0) {
+        const excluded = new Set(excludeLanguages.map((item) => (item === 'zh-hant' ? 'zh' : item)));
+        const available = DEFAULT_POOL.filter((item) => !excluded.has(item));
+        if (available.length > 0)
+            return choose(available);
+    }
+    return choose(DEFAULT_POOL);
 }
 export function buildSingleChallenge(index, options = {}) {
     const excluded = new Set(options.excludeLengths ?? []);
@@ -403,7 +408,7 @@ export function buildSingleChallenge(index, options = {}) {
     const expectedCount = available.length > 0 ? choose(available) : 300;
     const language = options.englishOnly
         ? 'en'
-        : normalizeChallengeLanguage(options.language);
+        : normalizeChallengeLanguage(options.language, options.excludeLanguages);
     const pack = LANGUAGE_PACKS[language];
     const action = choose(pack.actions);
     const prompt = [

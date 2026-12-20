@@ -13,6 +13,8 @@ import {
 import { deriveLayer1AuthenticityStatus, deriveProtocolObservation } from './layer1-protocol.ts'
 import {
   analyzeSampleReply,
+  buildReplacementChallenge,
+  DEFAULT_L3_SAMPLE_RETRIES,
   DEFAULT_L3_SAMPLE_RETRY_DELAY_MS,
   evaluateFingerprintSamples,
   extractBaselineMeta,
@@ -41,6 +43,7 @@ import {
   redactSecret,
 } from './sse.ts'
 import type {
+  ChallengeLanguage,
   CheckItemResult,
   CheckStatus,
   CircuitBreakInfo,
@@ -1267,13 +1270,17 @@ export async function runClaudeCodeVerificationSuite(
           imageMode: false,
         })
       } else {
-        const maxRetries = Math.max(0, options.sampleRetries ?? 1)
+        const maxRetries = Math.max(0, options.sampleRetries ?? DEFAULT_L3_SAMPLE_RETRIES)
         const retryDelayMs = options.sampleRetryDelayMs ?? DEFAULT_L3_SAMPLE_RETRY_DELAY_MS
+        const usedLengths: number[] = []
 
         const collectCcRound = async (
           roundChallenges: readonly FingerprintChallenge[],
           roundNumber: number,
         ): Promise<FingerprintSampleResult[]> => {
+          for (const challenge of roundChallenges) {
+            usedLengths.push(challenge.expectedCount)
+          }
           const out: FingerprintSampleResult[] = []
           for (let i = 0; i < roundChallenges.length; i += 1) {
             const challenge = roundChallenges[i]
@@ -1288,12 +1295,14 @@ export async function runClaudeCodeVerificationSuite(
               total: roundChallenges.length,
             })
 
-            const runOnce = async (): Promise<FingerprintSampleResult> => {
+            const runOnce = async (
+              activeChallenge: FingerprintChallenge,
+            ): Promise<FingerprintSampleResult> => {
               try {
                 const inv = await runSingleClaudeCliPrompt({
                   claudeCliPath,
                   model: options.model,
-                  prompt: challenge.prompt,
+                  prompt: activeChallenge.prompt,
                   proxy,
                   apiKey: options.apiKey,
                   timeoutMs,
@@ -1306,7 +1315,7 @@ export async function runClaudeCodeVerificationSuite(
                   inv.exitCode !== 0 && !replyText.trim()
                     ? inv.exchange?.errorText || inv.stderr || `exit ${inv.exitCode}`
                     : undefined
-                return analyzeSampleReply(challenge, replyText, false, errNote)
+                return analyzeSampleReply(activeChallenge, replyText, false, errNote)
               } catch (error) {
                 if (error instanceof CircuitBreakError) throw error
                 if (options.signal?.aborted) throw error
@@ -1314,14 +1323,21 @@ export async function runClaudeCodeVerificationSuite(
                   error instanceof Error ? error.message : String(error),
                   options.apiKey,
                 )
-                return analyzeSampleReply(challenge, '', false, msg)
+                return analyzeSampleReply(activeChallenge, '', false, msg)
               }
             }
 
-            let sample = await runOnce()
+            let activeChallenge = challenge
+            const usedLanguages: ChallengeLanguage[] = [challenge.language]
+            let sample = await runOnce(activeChallenge)
             for (let retry = 0; retry < maxRetries && !sample.accepted; retry += 1) {
               await sleepWithSignal(retryDelayMs, options.signal)
-              const retried = await runOnce()
+              activeChallenge = buildReplacementChallenge(activeChallenge, usedLengths, {
+                excludeLanguages: usedLanguages,
+                englishOnly: false,
+              })
+              usedLanguages.push(activeChallenge.language)
+              const retried = await runOnce(activeChallenge)
               if (retried.accepted || retried.parsedNumbers > sample.parsedNumbers) {
                 sample = retried
               }

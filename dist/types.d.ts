@@ -177,6 +177,7 @@ export type SequenceShapeReport = {
     readonly smallStepShare: number;
     readonly nearbyPairShare: number;
     readonly modelLike: boolean;
+    readonly looksLikePrng?: boolean;
 };
 export type FingerprintCandidate = {
     readonly model: string;
