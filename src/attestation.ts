@@ -35,7 +35,16 @@ function sanitizeChecks(
     title: scrubText(item.title),
     status: item.status,
     summary: scrubText(item.summary),
-    ...(item.metrics ? { metrics: { ...item.metrics } } : {}),
+    ...(item.metrics
+      ? {
+          metrics: Object.fromEntries(
+            Object.entries(item.metrics).map(([key, value]) => [
+              key,
+              typeof value === 'string' ? scrubText(value) : value,
+            ]),
+          ),
+        }
+      : {}),
   }))
 }
 
@@ -242,6 +251,25 @@ export async function reportToAttestationRecord(
   const safeRequestId = report.layer1?.requestId ? scrubText(report.layer1.requestId) : null
   const clientTrack: ClientTrack = report.clientTrack ?? 'standard-api'
   const clientIdentity = report.clientIdentity ? scrubText(report.clientIdentity) : null
+  const sanitizedL1Checks = sanitizeChecks(report.layer1?.checks)
+  const l1Checks: readonly CheckItemResult[] =
+    report.circuitBreak && !sanitizedL1Checks.some((check) => check.status === 'aborted')
+      ? [
+          ...sanitizedL1Checks,
+          {
+            id: 'l1-circuit-break',
+            layer: 'layer1',
+            dimension: 'authenticity',
+            title: 'Gateway policy or client-restriction circuit break',
+            status: 'aborted',
+            summary: scrubText(report.circuitBreak.message),
+            metrics: {
+              kind: report.circuitBreak.kind,
+              httpStatus: report.circuitBreak.httpStatus,
+            },
+          },
+        ]
+      : sanitizedL1Checks
 
   return {
     model: report.target.model,
@@ -257,9 +285,9 @@ export async function reportToAttestationRecord(
     ttftMs: report.layer1?.jitter?.ttftMs ?? null,
     sseChunkCount: report.layer1?.jitter?.chunkCount ?? null,
     sseStreamed: report.layer1?.jitter?.streamed ?? null,
-    l1ProtocolStatus: report.layer1?.status ?? 'skip',
+    l1ProtocolStatus: report.layer1?.status ?? (report.circuitBreak ? 'aborted' : 'skip'),
     l1SignatureOrTimestamp: sigCheck ? scrubText(sigCheck.summary) : null,
-    l1Checks: sanitizeChecks(report.layer1?.checks),
+    l1Checks,
     l2TokenizerStatus: report.layer2?.status ?? 'skip',
     l2TokenizerSummary: l2Summary ? scrubText(l2Summary) : null,
     l2TokenizerTopClass: l2Verdict?.topClassId ?? null,

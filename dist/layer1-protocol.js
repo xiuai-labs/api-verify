@@ -182,6 +182,28 @@ export function deriveProtocolObservation(layer1) {
         return null;
     if (layer1.observation)
         return layer1.observation;
+    const hasClientRestrictionSkip = layer1.checks.some((c) => c.id === 'l1-client-type-restricted');
+    const hasCircuitBreakOrRuntimeError = layer1.checks.some((c) => c.id === 'l1-circuit-break' ||
+        c.id === 'l1-lane-circuit-break' ||
+        c.id === 'l1-runtime-error');
+    const isAbortedOrFailedStop = layer1.status === 'aborted' || hasCircuitBreakOrRuntimeError;
+    const isSkipped = layer1.status === 'skip' || hasClientRestrictionSkip;
+    if (isAbortedOrFailedStop || isSkipped) {
+        const summary = isAbortedOrFailedStop
+            ? 'Protocol observation unavailable because verification stopped early after a gateway circuit break or request failure.'
+            : hasClientRestrictionSkip
+                ? 'Protocol observation unavailable on this track because standard API access is restricted to specific client types.'
+                : 'Protocol observation unavailable because this track was skipped.';
+        return {
+            nativePassThrough: 'unavailable',
+            thinkingSignatureObserved: null,
+            thinkingMode: 'not_applicable',
+            promptCacheReadObserved: null,
+            trueStreamingObserved: null,
+            ttftMs: null,
+            summary,
+        };
+    }
     const ttftMs = layer1.jitter?.ttftMs ?? null;
     const trueStreamingObserved = layer1.jitter
         ? layer1.jitter.streamed && !layer1.jitter.suspectedBuffered
@@ -208,27 +230,21 @@ export function deriveProtocolObservation(layer1) {
         const cacheReadHit = typeof cacheCheck?.metrics?.cacheReadHit === 'boolean'
             ? cacheCheck.metrics.cacheReadHit
             : null;
-        const runtimeFailed = layer1.checks.some((c) => (c.id === 'l1-runtime-error' || c.id === 'l1-lane-circuit-break') &&
-            (c.status === 'fail' || c.status === 'aborted'));
-        const nativePassThrough = runtimeFailed
-            ? 'unavailable'
-            : hasSig
-                ? 'native_signed'
-                : thinkingMode === 'none'
-                    ? 'compat_wrapped'
-                    : 'native_stream';
+        const nativePassThrough = hasSig
+            ? 'native_signed'
+            : thinkingMode === 'none'
+                ? 'compat_wrapped'
+                : 'native_stream';
         return {
             nativePassThrough,
-            thinkingSignatureObserved: runtimeFailed ? null : hasSig,
+            thinkingSignatureObserved: hasSig,
             thinkingMode,
             promptCacheReadObserved: cacheReadHit,
             trueStreamingObserved,
             ttftMs,
-            summary: runtimeFailed
-                ? 'Protocol observation unavailable because the request failed or timed out.'
-                : hasSig
-                    ? 'Native Anthropic stream with encrypted thinking signature pass-through observed.'
-                    : 'Streaming completion succeeded without encrypted thinking signatures (compatible wrapper or lightweight tier).',
+            summary: hasSig
+                ? 'Native Anthropic stream with encrypted thinking signature pass-through observed.'
+                : 'Streaming completion succeeded without encrypted thinking signatures (compatible wrapper or lightweight tier).',
         };
     }
     if (layer1.protocol === 'gemini') {

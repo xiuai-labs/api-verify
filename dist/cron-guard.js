@@ -101,6 +101,53 @@ export function evaluatePublishQualityGuard(records, options = {}) {
         diagnostic,
     };
 }
+export function isClientRestrictionCircuitBreak(circuitBreak) {
+    return circuitBreak?.kind === 'non_cc_toggle_required';
+}
+export async function makeClientRestrictedSkippedTrackRecord(manifest, baseUrl, item, clientTrack, durationMs, reason = '') {
+    const detail = reason.trim().slice(0, 220);
+    return stripRecordTracks(await reportToAttestationRecord({
+        schema: 'xiuai-api-verify-report-v1',
+        createdAt: new Date().toISOString(),
+        durationMs: Math.max(0, Math.round(durationMs)),
+        clientTrack,
+        clientIdentity: null,
+        target: {
+            baseUrl,
+            protocol: item.protocol,
+            model: item.model,
+            transportMode: 'direct',
+        },
+        overallStatus: 'skip',
+        circuitBreak: null,
+        layer1: {
+            status: 'skip',
+            protocol: item.protocol,
+            returnedModel: null,
+            requestId: null,
+            checks: [
+                {
+                    id: 'l1-client-type-restricted',
+                    layer: 'layer1',
+                    dimension: 'protocol_native',
+                    title: 'Client-type access boundary',
+                    status: 'skip',
+                    summary: 'This model or group restricts standard API access to specific client types (such as Claude Code CLI); Standard API track skipped without affecting other models.',
+                    metrics: {
+                        kind: 'non_cc_toggle_required',
+                        ...(detail ? { reason: detail } : {}),
+                    },
+                },
+            ],
+            jitter: null,
+            differentialDelta: null,
+        },
+        layer2: null,
+        layer3: null,
+        layer4: null,
+        baseline: extractBaselineMeta(manifest),
+    }));
+}
 export async function makeAbortedTrackRecord(manifest, baseUrl, item, clientTrack, reason) {
     return stripRecordTracks(await reportToAttestationRecord({
         schema: 'xiuai-api-verify-report-v1',

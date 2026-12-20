@@ -30,8 +30,10 @@ const {
   DEFAULT_TRANSIENT_RETRY_COOLDOWN_MS,
   decodeCompressedDetector,
   extractBaselineMeta,
+  isClientRestrictionCircuitBreak,
   isValidAttestationSnapshot,
   makeAbortedTrackRecord,
+  makeClientRestrictedSkippedTrackRecord,
   parseNonNegativeInt,
   publishWithQualityGuard,
   renderPromptToBitmapPng,
@@ -251,8 +253,15 @@ async function main() {
     lanes.get(laneKey)?.push(item)
   }
 
+  const hasClaudeCodeCompanionTrack = (item) =>
+    claudeTracksMode === 'both' &&
+    claudeCliAvailable &&
+    item.protocol === 'anthropic' &&
+    classifyProviderGroup(item.model) === 'claude'
+
   const runStandardApiTrack = async (laneName, item) => {
     const started = performance.now()
+    const canSkipClientRestricted = hasClaudeCodeCompanionTrack(item)
     try {
       const report = await runVerificationSuite({
         target: {
@@ -268,13 +277,41 @@ async function main() {
         tokenizerBank,
         imageRenderer: renderPromptToBitmapPng,
       })
+      if (canSkipClientRestricted && isClientRestrictionCircuitBreak(report.circuitBreak)) {
+        process.stderr.write(
+          `  [${laneName} api info] ${item.model} restricts standard-api to Claude Code clients; marking standard-api track as skip and continuing.\n`,
+        )
+        return makeClientRestrictedSkippedTrackRecord(
+          manifest,
+          values['base-url'],
+          item,
+          'standard-api',
+          performance.now() - started,
+          report.circuitBreak?.message ?? '',
+        )
+      }
       return stripRecordTracks(await reportToAttestationRecord(report))
     } catch (error) {
       const errMsg = error instanceof Error ? error.message : String(error)
-      process.stderr.write(`  [${laneName} api warn] ${item.model} failed: ${errMsg}\n`)
       if (error instanceof Error && error.name === 'CircuitBreakError') {
+        const circuitBreakInfo = 'info' in error ? error.info : null
+        if (canSkipClientRestricted && isClientRestrictionCircuitBreak(circuitBreakInfo)) {
+          process.stderr.write(
+            `  [${laneName} api info] ${item.model} restricts standard-api to Claude Code clients; marking standard-api track as skip and continuing.\n`,
+          )
+          return makeClientRestrictedSkippedTrackRecord(
+            manifest,
+            values['base-url'],
+            item,
+            'standard-api',
+            performance.now() - started,
+            circuitBreakInfo?.message ?? errMsg,
+          )
+        }
+        process.stderr.write(`  [${laneName} api warn] ${item.model} failed: ${errMsg}\n`)
         return makeAbortedTrackRecord(manifest, values['base-url'], item, 'standard-api', errMsg)
       }
+      process.stderr.write(`  [${laneName} api warn] ${item.model} failed: ${errMsg}\n`)
       return makeFailureTrackRecord(
         manifest,
         values['base-url'],

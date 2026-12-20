@@ -1,5 +1,5 @@
 import type { DubiasManifest } from './dubias/index.ts';
-import type { ApiProtocol, AttestationModelRecord, AttestationTrackRecord, ClientTrack, PublicAttestationSnapshot } from './types.ts';
+import type { ApiProtocol, AttestationModelRecord, AttestationTrackRecord, CircuitBreakInfo, ClientTrack, PublicAttestationSnapshot } from './types.ts';
 export declare const DEFAULT_INTER_MODEL_DELAY_MS = 4500;
 export declare const DEFAULT_INTER_MODEL_JITTER_MS = 3500;
 export declare const DEFAULT_CLAUDE_DELAY_MS = 18000;
@@ -33,6 +33,8 @@ export declare function collectAbortedAttestationModels(records: readonly Attest
 export declare function evaluatePublishQualityGuard(records: readonly AttestationModelRecord[], options?: {
     readonly allowAbortedPublish?: boolean;
 }): PublishQualityGuardResult;
+export declare function isClientRestrictionCircuitBreak(circuitBreak: Pick<CircuitBreakInfo, 'kind'> | null | undefined): boolean;
+export declare function makeClientRestrictedSkippedTrackRecord(manifest: DubiasManifest, baseUrl: string, item: LaneTargetItem, clientTrack: ClientTrack, durationMs: number, reason?: string): Promise<AttestationTrackRecord>;
 export declare function makeAbortedTrackRecord(manifest: DubiasManifest, baseUrl: string, item: LaneTargetItem, clientTrack: ClientTrack, reason: string): Promise<AttestationTrackRecord>;
 export declare function runProviderLane(params: {
     readonly laneName: string;

@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { readFileSync } from 'node:fs'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { tmpdir } from 'node:os'
@@ -61,11 +61,13 @@ import {
   inferProtocolForModel,
   inspectHttpFailure,
   inspectSequenceShape,
+  isClientRestrictionCircuitBreak,
   isCrossFamilyModelMismatch,
   isFlagshipModel,
   isProtocolEndpointUnsupportedError,
   isTransientRetryableTrackFailure,
   isValidAttestationSnapshot,
+  makeClientRestrictedSkippedTrackRecord,
   matchModelInLibrary,
   mergeDualTrackAttestationRecord,
   normalizeDualTrackAttestationRecord,
@@ -4389,5 +4391,830 @@ describe('Attestation cron publish quality guard, Claude throttling & lane circu
     expect(collectAbortedAttestationModels(orderedTailAbort).map((a) => a.model)).toEqual([
       'claude-sonnet-5-5',
     ])
+  })
+
+  it('records l1-circuit-break with kind and redacted message when circuitBreak fires with null layer1', async () => {
+    const syntheticSecret = ['sk', 'ant', 'fixture', '9999888877776666'].join('-')
+    const baseline = createPendingAttestationSnapshot(manifest).dubiasBaseline
+
+    const record = await reportToAttestationRecord({
+      schema: 'xiuai-api-verify-report-v1',
+      createdAt: '2026-12-20T03:00:00.000Z',
+      durationMs: 180,
+      clientTrack: 'standard-api',
+      clientIdentity: null,
+      target: {
+        baseUrl: 'https://router-api.xiu.ai',
+        protocol: 'anthropic',
+        model: 'claude-opus-5-5',
+        transportMode: 'direct',
+      },
+      overallStatus: 'aborted',
+      circuitBreak: {
+        kind: 'non_cc_toggle_required',
+        httpStatus: 400,
+        message: `HTTP 400: This group only allows Claude Code clients (ref ${syntheticSecret})`,
+      },
+      layer1: null,
+      layer2: null,
+      layer3: null,
+      layer4: null,
+      baseline,
+    })
+
+    expect(record.overallStatus).toBe('aborted')
+    expect(record.l1ProtocolStatus).toBe('aborted')
+    expect(record.l1Checks).toHaveLength(1)
+    expect(record.l1Checks[0]).toMatchObject({
+      id: 'l1-circuit-break',
+      layer: 'layer1',
+      dimension: 'authenticity',
+      title: 'Gateway policy or client-restriction circuit break',
+      status: 'aborted',
+      metrics: {
+        kind: 'non_cc_toggle_required',
+        httpStatus: 400,
+      },
+    })
+    expect(record.l1Checks[0]?.summary).toContain('[REDACTED]')
+    expect(record.l1Checks[0]?.summary).not.toContain(syntheticSecret)
+
+    const existingAbortedRecord = await reportToAttestationRecord({
+      schema: 'xiuai-api-verify-report-v1',
+      createdAt: '2026-12-20T03:01:00.000Z',
+      durationMs: 50,
+      clientTrack: 'standard-api',
+      clientIdentity: null,
+      target: {
+        baseUrl: 'https://router-api.xiu.ai',
+        protocol: 'anthropic',
+        model: 'claude-opus-5-5',
+        transportMode: 'direct',
+      },
+      overallStatus: 'aborted',
+      circuitBreak: {
+        kind: 'ban_scope_block',
+        httpStatus: 429,
+        message: 'Gateway policy circuit breaker triggered (HTTP 429).',
+      },
+      layer1: {
+        status: 'aborted',
+        protocol: 'anthropic',
+        returnedModel: null,
+        requestId: null,
+        checks: [
+          {
+            id: 'l1-lane-circuit-break',
+            layer: 'layer1',
+            title: 'Halted after Claude lane circuit break',
+            status: 'aborted',
+            summary: 'Already halted',
+          },
+        ],
+        jitter: null,
+        differentialDelta: null,
+      },
+      layer2: null,
+      layer3: null,
+      layer4: null,
+      baseline,
+    })
+    expect(existingAbortedRecord.l1Checks).toHaveLength(1)
+    expect(existingAbortedRecord.l1Checks[0]?.id).toBe('l1-lane-circuit-break')
+
+    expect(isClientRestrictionCircuitBreak({ kind: 'non_cc_toggle_required' })).toBe(true)
+    expect(isClientRestrictionCircuitBreak({ kind: 'ban_scope_block' })).toBe(false)
+    expect(isClientRestrictionCircuitBreak({ kind: 'template_block' })).toBe(false)
+    expect(isClientRestrictionCircuitBreak(null)).toBe(false)
+    expect(isClientRestrictionCircuitBreak(undefined)).toBe(false)
+
+    const skippedRecord = await makeClientRestrictedSkippedTrackRecord(
+      manifest,
+      'https://router-api.xiu.ai',
+      { protocol: 'anthropic', model: 'claude-opus-5-5' },
+      'standard-api',
+      142,
+      `HTTP 400: client restricted (${syntheticSecret})`,
+    )
+    expect(skippedRecord.overallStatus).toBe('skip')
+    expect(skippedRecord.l1ProtocolStatus).toBe('skip')
+    expect(skippedRecord.l2TokenizerStatus).toBe('skip')
+    expect(skippedRecord.l3FingerprintStatus).toBe('skip')
+    expect(skippedRecord.l4SanityStatus).toBe('skip')
+    expect(skippedRecord.l1Checks).toHaveLength(1)
+    expect(skippedRecord.l1Checks[0]).toMatchObject({
+      id: 'l1-client-type-restricted',
+      layer: 'layer1',
+      dimension: 'protocol_native',
+      title: 'Client-type access boundary',
+      status: 'skip',
+      summary:
+        'This model or group restricts standard API access to specific client types (such as Claude Code CLI); Standard API track skipped without affecting other models.',
+    })
+    expect(JSON.stringify(skippedRecord)).not.toContain(syntheticSecret)
+
+    const roundtripSnapshot = await sealAttestationSnapshot(manifest, [
+      record,
+      existingAbortedRecord,
+      skippedRecord,
+    ])
+
+    const circuitBreakRoundtrip = attestationRecordToVerifyReport(record, roundtripSnapshot)
+    expect(circuitBreakRoundtrip.protocolObservation).toMatchObject({
+      nativePassThrough: 'unavailable',
+      thinkingSignatureObserved: null,
+      promptCacheReadObserved: null,
+      trueStreamingObserved: null,
+    })
+    expect(circuitBreakRoundtrip.protocolObservation?.summary).toContain('circuit break')
+    expect(circuitBreakRoundtrip.protocolObservation?.summary).not.toContain('succeeded')
+
+    const laneAbortedRoundtrip = attestationRecordToVerifyReport(
+      existingAbortedRecord,
+      roundtripSnapshot,
+    )
+    expect(laneAbortedRoundtrip.protocolObservation).toMatchObject({
+      nativePassThrough: 'unavailable',
+      thinkingSignatureObserved: null,
+      promptCacheReadObserved: null,
+      trueStreamingObserved: null,
+    })
+
+    const skippedRoundtrip = attestationRecordToVerifyReport(skippedRecord, roundtripSnapshot)
+    expect(skippedRoundtrip.protocolObservation).toMatchObject({
+      nativePassThrough: 'unavailable',
+      thinkingSignatureObserved: null,
+      promptCacheReadObserved: null,
+      trueStreamingObserved: null,
+    })
+    expect(skippedRoundtrip.protocolObservation?.summary).toContain('specific client types')
+    expect(skippedRoundtrip.protocolObservation?.summary).not.toContain('succeeded')
+
+    const geminiAborted = await reportToAttestationRecord({
+      schema: 'xiuai-api-verify-report-v1',
+      createdAt: '2026-12-20T03:02:00.000Z',
+      durationMs: 60,
+      clientTrack: 'standard-api',
+      clientIdentity: null,
+      target: {
+        baseUrl: 'https://router-api.xiu.ai',
+        protocol: 'gemini',
+        model: 'gemini-4-neon',
+        transportMode: 'direct',
+      },
+      overallStatus: 'fail',
+      circuitBreak: null,
+      layer1: {
+        status: 'fail',
+        protocol: 'gemini',
+        returnedModel: null,
+        requestId: null,
+        checks: [
+          {
+            id: 'l1-runtime-error',
+            layer: 'layer1',
+            title: 'Protocol request failed',
+            status: 'fail',
+            summary: 'HTTP 502: Bad Gateway',
+          },
+        ],
+        jitter: null,
+        differentialDelta: null,
+      },
+      layer2: null,
+      layer3: null,
+      layer4: null,
+      baseline,
+    })
+    const geminiRuntimeFailRoundtrip = attestationRecordToVerifyReport(
+      geminiAborted,
+      await sealAttestationSnapshot(manifest, [geminiAborted]),
+    )
+    expect(geminiRuntimeFailRoundtrip.protocolObservation).toMatchObject({
+      nativePassThrough: 'unavailable',
+      thinkingSignatureObserved: null,
+      promptCacheReadObserved: null,
+      trueStreamingObserved: null,
+    })
+  })
+
+  it('skips standard-api without halting Claude lane, tail retry, or KV publish when dual-track model returns non_cc_toggle_required', async () => {
+    const items = [
+      { protocol: 'anthropic' as const, model: 'claude-sonnet-5-5' },
+      { protocol: 'anthropic' as const, model: 'claude-opus-5-5' },
+      { protocol: 'anthropic' as const, model: 'claude-haiku-5-5' },
+    ]
+    const executedCalls: string[] = []
+    const cooldowns: number[] = []
+    const resultsByKey = new Map()
+    let sonnetCcAttempts = 0
+    let opusApiTransportCalls = 0
+
+    const restrictedTransport: VerifyTransport = async () => {
+      opusApiTransportCalls += 1
+      return new Response(
+        JSON.stringify({
+          error: { message: 'This group only allows Claude Code clients' },
+        }),
+        { status: 400, headers: { 'content-type': 'application/json' } },
+      )
+    }
+
+    await runProviderLane({
+      laneName: 'claude',
+      items,
+      manifest,
+      baseUrl: 'https://router-api.xiu.ai',
+      claudeTracksMode: 'both',
+      claudeCliAvailable: true,
+      existingRecords: new Map(),
+      resultsByKey,
+      transientRetryCooldownMs: 500,
+      waitCooldown: async (ms) => {
+        cooldowns.push(ms)
+      },
+      waitLaneGap: async () => {},
+      log: () => {},
+      runClaudeCodeTrack: async (_lane, item) => {
+        executedCalls.push(`cc:${item.model}`)
+        if (item.model === 'claude-sonnet-5-5') {
+          sonnetCcAttempts += 1
+          if (sonnetCcAttempts === 1) {
+            const transientFail = await makeTrack(item.model, 'anthropic', 'claude-code', 'fail')
+            return {
+              ...transientFail,
+              l1ProtocolStatus: 'fail',
+              l1Checks: [
+                {
+                  id: 'l1-runtime-error',
+                  layer: 'layer1',
+                  title: 'Protocol request failed',
+                  status: 'fail',
+                  summary:
+                    'Local proxy guard stopped retry loop after 2 consecutive 0-token empty responses for claude-sonnet-5-5.',
+                },
+              ],
+            }
+          }
+        }
+        return makeTrack(item.model, 'anthropic', 'claude-code', 'pass')
+      },
+      runStandardApiTrack: async (_lane, item) => {
+        executedCalls.push(`api:${item.model}`)
+        if (item.model === 'claude-opus-5-5') {
+          const report = await runVerificationSuite({
+            target: {
+              baseUrl: 'https://router-api.xiu.ai',
+              apiKey: 'test-key-cc-only-1234',
+              protocol: 'anthropic',
+              model: item.model,
+              transportMode: 'direct',
+            },
+            layers: { layer1: true, layer2: false, layer3: false, layer4: false },
+            manifest,
+            transport: restrictedTransport,
+          })
+          expect(isClientRestrictionCircuitBreak(report.circuitBreak)).toBe(true)
+          return makeClientRestrictedSkippedTrackRecord(
+            manifest,
+            'https://router-api.xiu.ai',
+            item,
+            'standard-api',
+            report.durationMs,
+            report.circuitBreak?.message ?? '',
+          )
+        }
+        return makeTrack(item.model, 'anthropic', 'standard-api', 'pass')
+      },
+    })
+
+    expect(opusApiTransportCalls).toBe(1)
+    expect(cooldowns).toEqual([500])
+    expect(executedCalls).toEqual([
+      'cc:claude-sonnet-5-5',
+      'api:claude-sonnet-5-5',
+      'cc:claude-opus-5-5',
+      'api:claude-opus-5-5',
+      'cc:claude-haiku-5-5',
+      'api:claude-haiku-5-5',
+      'cc:claude-sonnet-5-5',
+    ])
+
+    const ordered = items
+      .map((item) => resultsByKey.get(`${item.protocol}:${item.model}`))
+      .filter((r): r is NonNullable<typeof r> => Boolean(r))
+    expect(ordered).toHaveLength(3)
+
+    const sonnetRecord = ordered[0]
+    const opusRecord = ordered[1]
+    const haikuRecord = ordered[2]
+    expect(sonnetRecord?.overallStatus).toBe('pass')
+    expect(opusRecord?.overallStatus).toBe('pass')
+    expect(opusRecord?.tracks?.['claude-code']?.overallStatus).toBe('pass')
+    expect(opusRecord?.tracks?.['standard-api']?.overallStatus).toBe('skip')
+    expect(opusRecord?.tracks?.['standard-api']?.l1Checks[0]?.id).toBe('l1-client-type-restricted')
+    expect(haikuRecord?.overallStatus).toBe('pass')
+    expect(haikuRecord?.tracks?.['claude-code']?.overallStatus).toBe('pass')
+    expect(haikuRecord?.tracks?.['standard-api']?.overallStatus).toBe('pass')
+
+    const failedCc = await makeTrack('claude-opus-5-5', 'anthropic', 'claude-code', 'fail')
+    const warnCc = await makeTrack('claude-opus-5-5', 'anthropic', 'claude-code', 'warn')
+    const skippedApi = opusRecord?.tracks?.['standard-api'] ?? null
+    expect(mergeDualTrackAttestationRecord(failedCc, skippedApi)?.overallStatus).toBe('fail')
+    expect(mergeDualTrackAttestationRecord(warnCc, skippedApi)?.overallStatus).toBe('warn')
+
+    const sealed = await sealAttestationSnapshot(manifest, ordered)
+    const methods: string[] = []
+    const publishOutcome = await publishWithQualityGuard({
+      orderedRecords: ordered,
+      snapshot: sealed,
+      publishUrl: 'https://verify-proxy.xiu.ai/attestation.json',
+      writeToken: 'write-token-secret',
+      fetchImpl: async (_url, init) => {
+        methods.push(init?.method ?? 'GET')
+        if (init?.method === 'PUT') return new Response('ok', { status: 200 })
+        return Response.json({ snapshotSha256: sealed.snapshotSha256 })
+      },
+      stdout: () => {},
+      stderr: () => {},
+    })
+    expect(publishOutcome.published).toBe(true)
+    expect(publishOutcome.exitCode).toBe(0)
+    expect(publishOutcome.guard.abortedCount).toBe(0)
+    expect(methods).toEqual(['PUT', 'GET'])
+
+    const standardApiRequests: string[] = []
+    let publishedBody = ''
+    let publishPutCount = 0
+    const dualMockServer = createServer((req, res) => {
+      const reqUrl = req.url ?? '/'
+      let bodyText = ''
+      req.on('data', (chunk: Buffer | string) => {
+        bodyText += String(chunk)
+      })
+      req.on('end', () => {
+        if (reqUrl === '/attestation.json' && req.method === 'PUT') {
+          publishPutCount += 1
+          publishedBody = bodyText
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(JSON.stringify({ ok: true }))
+          return
+        }
+        if (reqUrl === '/attestation.json' && req.method === 'GET') {
+          res.writeHead(200, { 'content-type': 'application/json' })
+          res.end(publishedBody)
+          return
+        }
+        const parsed = bodyText ? (JSON.parse(bodyText) as { model?: string }) : {}
+        const model = parsed.model ?? 'claude-haiku-5-5'
+        const ua = String(req.headers['user-agent'] ?? '')
+        if (ua.includes('claude-cli/')) {
+          res.writeHead(200, {
+            'content-type': 'text/event-stream',
+            'request-id': `req_cc_${model}`,
+          })
+          const sig = 'Eq0BCgIYAhIMccDualTrackSignaturePayload0123456789abcdef0123456789'
+          res.end(
+            `${[
+              `data: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_cc', model, usage: { input_tokens: 24, output_tokens: 0 } } })}`,
+              `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } })}`,
+              `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: 'ok' } })}`,
+              `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: sig } })}`,
+              `data: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}`,
+              `data: ${JSON.stringify({ type: 'content_block_start', index: 1, content_block: { type: 'text', text: '' } })}`,
+              `data: ${JSON.stringify({ type: 'content_block_delta', index: 1, delta: { type: 'text_delta', text: 'OK' } })}`,
+              `data: ${JSON.stringify({ type: 'content_block_stop', index: 1 })}`,
+              `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 12 } })}`,
+              `data: ${JSON.stringify({ type: 'message_stop' })}`,
+            ].join('\n\n')}\n\n`,
+          )
+          return
+        }
+        standardApiRequests.push(model)
+        if (model === 'claude-haiku-5-5') {
+          res.writeHead(400, { 'content-type': 'application/json' })
+          res.end(
+            JSON.stringify({ error: { message: 'This group only allows Claude Code clients' } }),
+          )
+          return
+        }
+        const sampleNumbers = Array.from({ length: 360 }, (_, idx) => (idx * 37 + 13) % 100).join(
+          ' ',
+        )
+        res.writeHead(200, {
+          'content-type': 'text/event-stream',
+          'request-id': `req_api_${model}`,
+        })
+        res.end(
+          `${[
+            `data: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_api', model, usage: { input_tokens: 20, output_tokens: 0 } } })}`,
+            `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}`,
+            `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: sampleNumbers } })}`,
+            `data: ${JSON.stringify({ type: 'content_block_stop', index: 0 })}`,
+            `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 180 } })}`,
+            `data: ${JSON.stringify({ type: 'message_stop' })}`,
+          ].join('\n\n')}\n\n`,
+        )
+      })
+    })
+
+    await new Promise<void>((resolveReady, rejectReady) => {
+      dualMockServer.once('error', rejectReady)
+      dualMockServer.listen(0, '127.0.0.1', () => {
+        dualMockServer.removeListener('error', rejectReady)
+        resolveReady()
+      })
+    })
+
+    const tempDir = await mkdtemp(join(tmpdir(), 'xiuai-cron-dual-cc-only-'))
+    const outPath = join(tempDir, 'attestation-dual.json')
+    const stubCliPath = join(tempDir, 'stub-claude.mjs')
+    await writeFile(
+      stubCliPath,
+      [
+        `#!${process.execPath}`,
+        'const args = process.argv.slice(2);',
+        'if (args.includes("--version")) { console.log("2.1.353 (Claude Code)"); process.exit(0); }',
+        'const modelIdx = args.indexOf("--model");',
+        'const model = modelIdx >= 0 ? args[modelIdx + 1] : "claude-haiku-5-5";',
+        'const base = process.env.ANTHROPIC_BASE_URL;',
+        'const tok = process.env.ANTHROPIC_AUTH_TOKEN;',
+        'const r = await fetch(base + "/v1/messages", {',
+        '  method: "POST",',
+        '  headers: { "content-type": "application/json", "user-agent": "claude-cli/2.1.353 (external, cli)", "authorization": "Bearer " + tok },',
+        '  body: JSON.stringify({ model, stream: true, max_tokens: 2048, thinking: { type: "adaptive" }, messages: [{ role: "user", content: "ping" }] }),',
+        '});',
+        'const txt = await r.text();',
+        'if (!r.ok) { process.stderr.write(txt); process.exit(1); }',
+        'process.stdout.write("OK");',
+      ].join('\n'),
+      'utf8',
+    )
+    await chmod(stubCliPath, 0o755)
+
+    const { port } = dualMockServer.address() as AddressInfo
+    const origin = `http://127.0.0.1:${port}`
+
+    try {
+      const cliResult = await new Promise<{
+        readonly exitCode: number | null
+        readonly stdout: string
+        readonly stderr: string
+      }>((resolveCli, rejectCli) => {
+        const child = spawn(
+          process.execPath,
+          [
+            join(PACKAGE_ROOT, 'scripts', 'attestation-cron.mjs'),
+            '--base-url',
+            origin,
+            '--publish-url',
+            `${origin}/attestation.json`,
+            '--claude-tracks',
+            'both',
+            '--claude-cli-path',
+            stubCliPath,
+            '--targets',
+            'anthropic:claude-haiku-5-5,anthropic:claude-haiku-4-5',
+            '--claude-delay-ms',
+            '0',
+            '--claude-jitter-ms',
+            '0',
+            '--retry-cooldown-ms',
+            '0',
+            '--out',
+            outPath,
+          ],
+          {
+            cwd: PACKAGE_ROOT,
+            env: {
+              ...process.env,
+              XIUAI_VERIFY_API_KEY: 'test-cron-dual-key-1234',
+              ATTESTATION_WRITE_TOKEN: 'test-write-token-5678',
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        )
+        let stdout = ''
+        let stderr = ''
+        child.stdout.on('data', (chunk: Buffer | string) => {
+          stdout += String(chunk)
+        })
+        child.stderr.on('data', (chunk: Buffer | string) => {
+          stderr += String(chunk)
+        })
+        child.on('error', rejectCli)
+        child.on('close', (code) => {
+          resolveCli({ exitCode: code, stdout, stderr })
+        })
+      })
+
+      expect(cliResult.exitCode).toBe(0)
+      expect(publishPutCount).toBe(1)
+      expect(standardApiRequests.filter((m) => m === 'claude-haiku-5-5')).toHaveLength(1)
+      expect(standardApiRequests.some((m) => m === 'claude-haiku-4-5')).toBe(true)
+      expect(cliResult.stderr).toContain(
+        '[claude api info] claude-haiku-5-5 restricts standard-api to Claude Code clients; marking standard-api track as skip and continuing.',
+      )
+
+      const written = JSON.parse(await readFile(outPath, 'utf8')) as {
+        readonly records: readonly {
+          readonly model: string
+          readonly overallStatus: string
+          readonly tracks?: {
+            readonly 'claude-code'?: { readonly overallStatus: string }
+            readonly 'standard-api'?: {
+              readonly overallStatus: string
+              readonly l1Checks: readonly { readonly id: string; readonly status: string }[]
+            }
+          }
+        }[]
+      }
+      expect(isValidAttestationSnapshot(written)).toBe(true)
+      expect(written.records).toHaveLength(2)
+      expect(written.records[0]?.model).toBe('claude-haiku-5-5')
+      expect(written.records[0]?.overallStatus).toBe('pass')
+      expect(written.records[0]?.tracks?.['claude-code']?.overallStatus).toBe('pass')
+      expect(written.records[0]?.tracks?.['standard-api']?.overallStatus).toBe('skip')
+      expect(written.records[0]?.tracks?.['standard-api']?.l1Checks[0]?.id).toBe(
+        'l1-client-type-restricted',
+      )
+      expect(written.records[1]?.model).toBe('claude-haiku-4-5')
+      expect(written.records[1]?.overallStatus).not.toBe('aborted')
+    } finally {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {})
+      await new Promise<void>((resolveClose) => {
+        dualMockServer.close(() => resolveClose())
+        dualMockServer.closeAllConnections?.()
+      })
+    }
+  })
+
+  it('still halts Claude lane immediately, cancels tail retries, and blocks KV publish on ban_scope_block or template_block', async () => {
+    const scenarios = [
+      {
+        name: 'ban_scope_block' as const,
+        expectedHttpStatus: 429,
+        transport: async () =>
+          new Response(
+            JSON.stringify({ error: { message: 'Temporary Claude family ban active' } }),
+            {
+              status: 429,
+              headers: {
+                'content-type': 'application/json',
+                'x-xiu-ban-scope': 'claude_family',
+              },
+            },
+          ),
+      },
+      {
+        name: 'template_block' as const,
+        expectedHttpStatus: 400,
+        transport: async () =>
+          new Response(
+            JSON.stringify({ error: { message: 'anti-distillation template block triggered' } }),
+            {
+              status: 400,
+              headers: { 'content-type': 'application/json' },
+            },
+          ),
+      },
+    ]
+
+    for (const scenario of scenarios) {
+      const items = [
+        { protocol: 'anthropic' as const, model: 'claude-sonnet-5-5' },
+        { protocol: 'anthropic' as const, model: 'claude-opus-5-5' },
+        { protocol: 'anthropic' as const, model: 'claude-haiku-5-5' },
+      ]
+      const executedCalls: string[] = []
+      const resultsByKey = new Map()
+      let cooldownCalls = 0
+      let breakerTransportCalls = 0
+
+      await runProviderLane({
+        laneName: 'claude',
+        items,
+        manifest,
+        baseUrl: 'https://router-api.xiu.ai',
+        claudeTracksMode: 'both',
+        claudeCliAvailable: true,
+        existingRecords: new Map(),
+        resultsByKey,
+        transientRetryCooldownMs: 500,
+        waitCooldown: async () => {
+          cooldownCalls += 1
+        },
+        waitLaneGap: async () => {},
+        log: () => {},
+        runClaudeCodeTrack: async (_lane, item) => {
+          executedCalls.push(`cc:${item.model}`)
+          if (item.model === 'claude-sonnet-5-5') {
+            const transientFail = await makeTrack(item.model, 'anthropic', 'claude-code', 'fail')
+            return {
+              ...transientFail,
+              l1ProtocolStatus: 'fail',
+              l1Checks: [
+                {
+                  id: 'l1-runtime-error',
+                  layer: 'layer1',
+                  title: 'Protocol request failed',
+                  status: 'fail',
+                  summary:
+                    'Local proxy guard stopped retry loop after 2 consecutive 0-token empty responses for claude-sonnet-5-5.',
+                },
+              ],
+            }
+          }
+          return makeTrack(item.model, 'anthropic', 'claude-code', 'pass')
+        },
+        runStandardApiTrack: async (_lane, item) => {
+          executedCalls.push(`api:${item.model}`)
+          if (item.model === 'claude-opus-5-5') {
+            const report = await runVerificationSuite({
+              target: {
+                baseUrl: 'https://router-api.xiu.ai',
+                apiKey: 'test-key-breaker-1234',
+                protocol: 'anthropic',
+                model: item.model,
+                transportMode: 'direct',
+              },
+              layers: { layer1: true, layer2: false, layer3: false, layer4: false },
+              manifest,
+              transport: async () => {
+                breakerTransportCalls += 1
+                return scenario.transport()
+              },
+            })
+            expect(report.circuitBreak?.kind).toBe(scenario.name)
+            expect(isClientRestrictionCircuitBreak(report.circuitBreak)).toBe(false)
+            return stripRecordTracks(await reportToAttestationRecord(report))
+          }
+          return makeTrack(item.model, 'anthropic', 'standard-api', 'pass')
+        },
+      })
+
+      expect(breakerTransportCalls).toBe(1)
+      expect(cooldownCalls).toBe(0)
+      expect(executedCalls).toEqual([
+        'cc:claude-sonnet-5-5',
+        'api:claude-sonnet-5-5',
+        'cc:claude-opus-5-5',
+        'api:claude-opus-5-5',
+      ])
+
+      const ordered = items
+        .map((item) => resultsByKey.get(`${item.protocol}:${item.model}`))
+        .filter((r): r is NonNullable<typeof r> => Boolean(r))
+      expect(ordered).toHaveLength(3)
+      expect(ordered[1]?.tracks?.['standard-api']?.overallStatus).toBe('aborted')
+      expect(ordered[1]?.tracks?.['standard-api']?.l1Checks[0]).toMatchObject({
+        id: 'l1-circuit-break',
+        status: 'aborted',
+        metrics: {
+          kind: scenario.name,
+          httpStatus: scenario.expectedHttpStatus,
+        },
+      })
+      expect(ordered[2]?.overallStatus).toBe('aborted')
+      expect(ordered[2]?.tracks?.['claude-code']?.overallStatus).toBe('aborted')
+      expect(ordered[2]?.tracks?.['standard-api']?.overallStatus).toBe('aborted')
+
+      const sealed = await sealAttestationSnapshot(manifest, ordered)
+      let putAttempts = 0
+      const publishOutcome = await publishWithQualityGuard({
+        orderedRecords: ordered,
+        snapshot: sealed,
+        publishUrl: 'https://verify-proxy.xiu.ai/attestation.json',
+        writeToken: 'write-token-secret',
+        fetchImpl: async () => {
+          putAttempts += 1
+          return new Response('ok', { status: 200 })
+        },
+        stderr: () => {},
+      })
+      expect(publishOutcome.published).toBe(false)
+      expect(publishOutcome.exitCode).toBe(1)
+      expect(publishOutcome.guard.abortedCount).toBe(2)
+      expect(putAttempts).toBe(0)
+    }
+  })
+
+  it('keeps strict aborted stop-loss in api-only claudeTracksMode when non_cc_toggle_required occurs', async () => {
+    const upstreamRequests: string[] = []
+    let publishPutCount = 0
+
+    const mockServer = createServer((req, res) => {
+      const reqUrl = req.url ?? '/'
+      if (reqUrl === '/attestation.json' && req.method === 'PUT') {
+        publishPutCount += 1
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ ok: true }))
+        return
+      }
+      upstreamRequests.push(`${req.method ?? 'GET'} ${reqUrl}`)
+      res.writeHead(400, { 'content-type': 'application/json' })
+      res.end(JSON.stringify({ error: { message: 'This group only allows Claude Code clients' } }))
+    })
+
+    await new Promise<void>((resolveReady, rejectReady) => {
+      mockServer.once('error', rejectReady)
+      mockServer.listen(0, '127.0.0.1', () => {
+        mockServer.removeListener('error', rejectReady)
+        resolveReady()
+      })
+    })
+
+    const tempDir = await mkdtemp(join(tmpdir(), 'xiuai-cron-api-only-cc-group-'))
+    const outPath = join(tempDir, 'attestation-api-only.json')
+    const { port } = mockServer.address() as AddressInfo
+    const origin = `http://127.0.0.1:${port}`
+
+    try {
+      const cliResult = await new Promise<{
+        readonly exitCode: number | null
+        readonly stdout: string
+        readonly stderr: string
+      }>((resolveCli, rejectCli) => {
+        const child = spawn(
+          process.execPath,
+          [
+            join(PACKAGE_ROOT, 'scripts', 'attestation-cron.mjs'),
+            '--base-url',
+            origin,
+            '--publish-url',
+            `${origin}/attestation.json`,
+            '--claude-tracks',
+            'api',
+            '--targets',
+            'anthropic:claude-opus-5-5,anthropic:claude-haiku-5-5',
+            '--claude-delay-ms',
+            '0',
+            '--claude-jitter-ms',
+            '0',
+            '--retry-cooldown-ms',
+            '0',
+            '--out',
+            outPath,
+          ],
+          {
+            cwd: PACKAGE_ROOT,
+            env: {
+              ...process.env,
+              XIUAI_VERIFY_API_KEY: 'test-cron-api-only-key-1234',
+              ATTESTATION_WRITE_TOKEN: 'test-write-token-5678',
+            },
+            stdio: ['ignore', 'pipe', 'pipe'],
+          },
+        )
+        let stdout = ''
+        let stderr = ''
+        child.stdout.on('data', (chunk: Buffer | string) => {
+          stdout += String(chunk)
+        })
+        child.stderr.on('data', (chunk: Buffer | string) => {
+          stderr += String(chunk)
+        })
+        child.on('error', rejectCli)
+        child.on('close', (code) => {
+          resolveCli({ exitCode: code, stdout, stderr })
+        })
+      })
+
+      expect(cliResult.exitCode).toBe(1)
+      expect(upstreamRequests).toHaveLength(1)
+      expect(publishPutCount).toBe(0)
+      expect(cliResult.stderr).toContain('Publish blocked by quality guard')
+      expect(cliResult.stderr).not.toContain('marking standard-api track as skip')
+
+      const written = JSON.parse(await readFile(outPath, 'utf8')) as {
+        readonly records: readonly {
+          readonly model: string
+          readonly overallStatus: string
+          readonly l1Checks: readonly {
+            readonly id: string
+            readonly status: string
+            readonly metrics?: Readonly<Record<string, string | number | boolean | null>>
+          }[]
+        }[]
+      }
+      expect(isValidAttestationSnapshot(written)).toBe(true)
+      expect(written.records).toHaveLength(2)
+      expect(written.records[0]?.overallStatus).toBe('aborted')
+      expect(written.records[0]?.l1Checks[0]).toMatchObject({
+        id: 'l1-circuit-break',
+        status: 'aborted',
+        metrics: {
+          kind: 'non_cc_toggle_required',
+          httpStatus: 400,
+        },
+      })
+      expect(written.records[1]?.overallStatus).toBe('aborted')
+    } finally {
+      await rm(tempDir, { recursive: true, force: true }).catch(() => {})
+      await new Promise<void>((resolveClose) => {
+        mockServer.close(() => resolveClose())
+        mockServer.closeAllConnections?.()
+      })
+    }
   })
 })
