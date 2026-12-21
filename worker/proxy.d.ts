@@ -14,6 +14,10 @@ export type ProxyOptions = {
   readonly fetchImpl?: typeof fetch
 }
 
+export declare const SNAPSHOT_SHRINK_MIN_EXISTING_RECORDS: number
+export declare const SNAPSHOT_SHRINK_MIN_RATIO: number
+export declare const SNAPSHOT_SHRINK_OVERRIDE_HEADER: string
+export declare const SNAPSHOT_EXPECTED_SHA256_HEADER: string
 export declare function isBlockedSsrfHost(hostname: string): boolean
 export declare function validateUpstreamUrl(
   value: unknown,

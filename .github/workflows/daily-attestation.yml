@@ -6,16 +6,35 @@ on:
   workflow_dispatch:
     inputs:
       targets:
-        description: 'Optional comma-separated protocol:model overrides for new model releases'
+        description: 'Optional comma-separated protocol:model overrides for targeted verification'
         required: false
         default: ''
+        type: string
+      publish_mode:
+        description: 'Publish mode: auto (full publishes, targeted dry-runs), dry-run (artifact only), merge (safely merge targets into live snapshot)'
+        required: false
+        default: 'auto'
+        type: choice
+        options:
+          - auto
+          - dry-run
+          - merge
       claude_tracks:
         description: 'Claude verification tracks (both | cc | api)'
         required: false
         default: 'both'
+        type: choice
+        options:
+          - both
+          - cc
+          - api
 
 permissions:
   contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'workflow_dispatch' && (github.event.inputs.publish_mode == 'dry-run' || ((github.event.inputs.publish_mode == 'auto' || github.event.inputs.publish_mode == '') && github.event.inputs.targets != '')) && format('xiuai-attestation-dry-run-{0}', github.run_id) || 'xiuai-attestation-publish' }}
+  cancel-in-progress: false
 
 jobs:
   attest:
@@ -26,18 +45,68 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
+      - name: Resolve execution and publish mode
+        id: plan
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RAW_TARGETS: ${{ github.event.inputs.targets }}
+          RAW_PUBLISH_MODE: ${{ github.event.inputs.publish_mode || 'auto' }}
+        run: |
+          set -euo pipefail
+          case "$RAW_TARGETS" in
+            *$'\n'*|*$'\r'*)
+              echo "targets input must be a single comma-separated line." >&2
+              exit 1
+              ;;
+          esac
+          TARGETS=$(printf '%s' "$RAW_TARGETS" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            EFFECTIVE_MODE="full-publish"
+            TARGETS=""
+          else
+            case "$RAW_PUBLISH_MODE" in
+              auto)
+                if [ -n "$TARGETS" ]; then
+                  EFFECTIVE_MODE="dry-run"
+                else
+                  EFFECTIVE_MODE="full-publish"
+                fi
+                ;;
+              dry-run)
+                EFFECTIVE_MODE="dry-run"
+                ;;
+              merge)
+                if [ -z "$TARGETS" ]; then
+                  echo "publish_mode=merge requires non-empty targets input." >&2
+                  exit 1
+                fi
+                EFFECTIVE_MODE="merge"
+                ;;
+              *)
+                echo "Unsupported publish_mode: $RAW_PUBLISH_MODE (expected auto, dry-run, or merge)." >&2
+                exit 1
+                ;;
+            esac
+          fi
+          {
+            echo "effective_mode=$EFFECTIVE_MODE"
+            echo "targets=$TARGETS"
+          } >> "$GITHUB_OUTPUT"
+          echo "Resolved attestation plan: event=$EVENT_NAME publish_mode=$RAW_PUBLISH_MODE effective_mode=$EFFECTIVE_MODE targets=${TARGETS:-<catalog>}"
       - name: Install official Claude Code CLI
         run: |
           npm install -g @anthropic-ai/claude-code
           claude --version
-      - name: Run live dual-track multi-layer attestation
+      - name: Run live dual-track multi-layer attestation (dry-run, no publish credentials)
+        if: ${{ steps.plan.outputs.effective_mode == 'dry-run' }}
+        shell: bash
         env:
           XIUAI_VERIFY_API_KEY: ${{ secrets.XIUAI_VERIFY_API_KEY }}
-          ATTESTATION_PUBLISH_URL: ${{ secrets.ATTESTATION_PUBLISH_URL }}
-          ATTESTATION_WRITE_TOKEN: ${{ secrets.ATTESTATION_WRITE_TOKEN }}
-          INPUT_TARGETS: ${{ github.event.inputs.targets }}
+          INPUT_TARGETS: ${{ steps.plan.outputs.targets }}
           INPUT_CLAUDE_TRACKS: ${{ github.event.inputs.claude_tracks || 'both' }}
         run: |
+          set -euo pipefail
           if [ -n "$INPUT_TARGETS" ]; then
             node --experimental-strip-types scripts/attestation-cron.mjs \
               --base-url https://router-api.xiu.ai \
@@ -48,6 +117,48 @@ jobs:
               --claude-jitter-ms 10000 \
               --claude-tracks "$INPUT_CLAUDE_TRACKS" \
               --targets "$INPUT_TARGETS" \
+              --no-publish \
+              --out ./attestation-latest.json
+          else
+            node --experimental-strip-types scripts/attestation-cron.mjs \
+              --sync-catalog \
+              --base-url https://router-api.xiu.ai \
+              --cadence-hours 24 \
+              --delay-ms 4500 \
+              --jitter-ms 3500 \
+              --claude-delay-ms 18000 \
+              --claude-jitter-ms 10000 \
+              --claude-tracks "$INPUT_CLAUDE_TRACKS" \
+              --no-publish \
+              --out ./attestation-latest.json
+          fi
+      - name: Run live dual-track multi-layer attestation and publish
+        if: ${{ steps.plan.outputs.effective_mode == 'full-publish' || steps.plan.outputs.effective_mode == 'merge' }}
+        shell: bash
+        env:
+          XIUAI_VERIFY_API_KEY: ${{ secrets.XIUAI_VERIFY_API_KEY }}
+          ATTESTATION_PUBLISH_URL: ${{ secrets.ATTESTATION_PUBLISH_URL }}
+          ATTESTATION_WRITE_TOKEN: ${{ secrets.ATTESTATION_WRITE_TOKEN }}
+          EFFECTIVE_MODE: ${{ steps.plan.outputs.effective_mode }}
+          INPUT_TARGETS: ${{ steps.plan.outputs.targets }}
+          INPUT_CLAUDE_TRACKS: ${{ github.event.inputs.claude_tracks || 'both' }}
+        run: |
+          set -euo pipefail
+          if [ "$EFFECTIVE_MODE" = "merge" ]; then
+            if [ -z "$INPUT_TARGETS" ]; then
+              echo "Refusing merge publish without explicit targets." >&2
+              exit 1
+            fi
+            node --experimental-strip-types scripts/attestation-cron.mjs \
+              --base-url https://router-api.xiu.ai \
+              --cadence-hours 24 \
+              --delay-ms 4500 \
+              --jitter-ms 3500 \
+              --claude-delay-ms 18000 \
+              --claude-jitter-ms 10000 \
+              --claude-tracks "$INPUT_CLAUDE_TRACKS" \
+              --targets "$INPUT_TARGETS" \
+              --merge-existing \
               --out ./attestation-latest.json
           else
             node --experimental-strip-types scripts/attestation-cron.mjs \

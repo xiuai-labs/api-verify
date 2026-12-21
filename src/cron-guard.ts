@@ -14,8 +14,37 @@ import type {
   AttestationTrackRecord,
   CircuitBreakInfo,
   ClientTrack,
-  PublicAttestationSnapshot,
 } from './types.ts'
+
+export {
+  type AbortedAttestationModel,
+  buildUncachedSnapshotUrl,
+  type CronPublishConfigInput,
+  type CronPublishConfigValidation,
+  type CronPublishMode,
+  collectAbortedAttestationModels,
+  countUniqueRecordKeys,
+  type ExistingSnapshotFetchResult,
+  evaluatePublishQualityGuard,
+  evaluateSnapshotShrinkGuard,
+  fetchExistingAttestationSnapshot,
+  findDuplicateRecordKeys,
+  mergeAttestationRecords,
+  type PublishQualityGuardResult,
+  parseAttestationTargets,
+  publishAttestationSnapshot,
+  publishWithQualityGuard,
+  type ResumeSnapshotValidationResult,
+  SNAPSHOT_EXPECTED_SHA256_HEADER,
+  SNAPSHOT_SHRINK_MIN_EXISTING_RECORDS,
+  SNAPSHOT_SHRINK_MIN_RATIO,
+  SNAPSHOT_SHRINK_OVERRIDE_HEADER,
+  type SnapshotShrinkGuardResult,
+  SUPPORTED_ATTESTATION_PROTOCOLS,
+  sealMergedAttestationSnapshot,
+  validateCronPublishConfig,
+  validateResumeAttestationSnapshot,
+} from './snapshot-guard.ts'
 
 export const DEFAULT_INTER_MODEL_DELAY_MS = 4500
 export const DEFAULT_INTER_MODEL_JITTER_MS = 3500
@@ -75,19 +104,6 @@ export type LaneDelayConfig = {
   readonly claudeJitterMs?: number
 }
 
-export type AbortedAttestationModel = {
-  readonly model: string
-  readonly protocol: ApiProtocol
-  readonly tracks: readonly string[]
-}
-
-export type PublishQualityGuardResult = {
-  readonly allowed: boolean
-  readonly abortedCount: number
-  readonly abortedModels: readonly AbortedAttestationModel[]
-  readonly diagnostic: string
-}
-
 export type LaneTargetItem = {
   readonly protocol: ApiProtocol
   readonly model: string
@@ -120,57 +136,6 @@ export function computeLaneDelayMs(
   )
   const jitter = jitterMs > 0 ? Math.floor(randomFn() * (jitterMs + 1)) : 0
   return baseDelayMs + jitter
-}
-
-export function collectAbortedAttestationModels(
-  records: readonly AttestationModelRecord[],
-): readonly AbortedAttestationModel[] {
-  const aborted: AbortedAttestationModel[] = []
-  for (const record of records) {
-    const tracks: string[] = []
-    if (record.overallStatus === 'aborted') {
-      tracks.push(`overall:${record.clientTrack ?? 'standard-api'}`)
-    }
-    if (record.tracks?.['claude-code']?.overallStatus === 'aborted') {
-      tracks.push('claude-code')
-    }
-    if (record.tracks?.['standard-api']?.overallStatus === 'aborted') {
-      tracks.push('standard-api')
-    }
-    if (tracks.length > 0) {
-      aborted.push({
-        model: record.model,
-        protocol: record.protocol,
-        tracks: [...new Set(tracks)],
-      })
-    }
-  }
-  return aborted
-}
-
-export function evaluatePublishQualityGuard(
-  records: readonly AttestationModelRecord[],
-  options: { readonly allowAbortedPublish?: boolean } = {},
-): PublishQualityGuardResult {
-  const abortedModels = collectAbortedAttestationModels(records)
-  const abortedCount = abortedModels.length
-  const allowAbortedPublish = Boolean(options.allowAbortedPublish)
-  const allowed = abortedCount === 0 || allowAbortedPublish
-  const modelList = abortedModels
-    .map((entry) => `${entry.model} (${entry.tracks.join(', ')})`)
-    .join('; ')
-  const diagnostic =
-    abortedCount === 0
-      ? 'Publish quality guard passed: 0 aborted model(s).'
-      : allowed
-        ? `Publish quality guard override (--allow-aborted-publish): proceeding with ${abortedCount} aborted model(s): ${modelList}.`
-        : `Publish blocked by quality guard: ${abortedCount} aborted model(s) detected [${modelList}]. Refusing to overwrite live KV snapshot (pass --allow-aborted-publish to override).`
-  return {
-    allowed,
-    abortedCount,
-    abortedModels,
-    diagnostic,
-  }
 }
 
 export function isClientRestrictionCircuitBreak(
@@ -541,96 +506,4 @@ export async function runProviderLane(params: {
       break
     }
   }
-}
-
-export async function publishAttestationSnapshot(
-  publishUrl: string,
-  writeToken: string,
-  snapshot: PublicAttestationSnapshot,
-  fetchImpl: typeof fetch = fetch,
-  stdout: (msg: string) => void = (msg) => {
-    process.stdout.write(msg)
-  },
-): Promise<void> {
-  const payloadText = `${JSON.stringify(snapshot, null, 2)}\n`
-  const putResp = await fetchImpl(publishUrl, {
-    method: 'PUT',
-    headers: {
-      Authorization: `Bearer ${writeToken}`,
-      'Content-Type': 'application/json; charset=utf-8',
-    },
-    body: payloadText,
-  })
-  if (!putResp.ok) {
-    const detail = (await putResp.text()).slice(0, 300)
-    throw new Error(`Publish PUT ${publishUrl} failed (HTTP ${putResp.status}): ${detail}`)
-  }
-
-  const getResp = await fetchImpl(publishUrl, {
-    method: 'GET',
-    headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
-  })
-  if (!getResp.ok) {
-    throw new Error(`Publish readback GET ${publishUrl} failed (HTTP ${getResp.status})`)
-  }
-  const readback = (await getResp.json()) as { snapshotSha256?: string } | null
-  if (readback?.snapshotSha256 !== snapshot.snapshotSha256) {
-    throw new Error(
-      `Publish readback SHA-256 mismatch: expected ${snapshot.snapshotSha256}, got ${readback?.snapshotSha256 ?? 'missing'}`,
-    )
-  }
-  stdout(
-    `Published and verified live snapshot at ${publishUrl} (SHA-256: ${snapshot.snapshotSha256})\n`,
-  )
-}
-
-export async function publishWithQualityGuard(params: {
-  readonly orderedRecords: readonly AttestationModelRecord[]
-  readonly snapshot: PublicAttestationSnapshot
-  readonly publishUrl: string
-  readonly writeToken: string
-  readonly allowAbortedPublish?: boolean
-  readonly fetchImpl?: typeof fetch
-  readonly stdout?: (msg: string) => void
-  readonly stderr?: (msg: string) => void
-}): Promise<{
-  readonly published: boolean
-  readonly exitCode: number
-  readonly guard: PublishQualityGuardResult
-}> {
-  const stdout =
-    params.stdout ??
-    ((msg: string) => {
-      process.stdout.write(msg)
-    })
-  const stderr =
-    params.stderr ??
-    ((msg: string) => {
-      process.stderr.write(msg)
-    })
-  const guard = evaluatePublishQualityGuard(params.orderedRecords, {
-    allowAbortedPublish: params.allowAbortedPublish,
-  })
-  if (!guard.allowed) {
-    stderr(`${guard.diagnostic}\n`)
-    return { published: false, exitCode: 1, guard }
-  }
-  if (guard.abortedCount > 0) {
-    stderr(`${guard.diagnostic}\n`)
-  }
-  if (params.publishUrl && params.writeToken) {
-    await publishAttestationSnapshot(
-      params.publishUrl,
-      params.writeToken,
-      params.snapshot,
-      params.fetchImpl ?? fetch,
-      stdout,
-    )
-    return { published: true, exitCode: 0, guard }
-  }
-  if (params.publishUrl && !params.writeToken) {
-    stderr('Skipping cloud publish: ATTESTATION_WRITE_TOKEN is not set.\n')
-    return { published: false, exitCode: 1, guard }
-  }
-  return { published: false, exitCode: 0, guard }
 }

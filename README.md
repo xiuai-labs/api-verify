@@ -91,11 +91,11 @@ import { proxyRequest } from '@xiuai/api-verify/worker'
 
 Deploy `worker/proxy.js` on an isolated cookie-free subdomain (see `worker/wrangler.example.jsonc`). It provides:
 - **Anti-SSRF Proxy (`POST /` and `POST /api/verify-proxy`)**: HTTPS port 443 public domains only; blocks IPv4/IPv6 literals, numeric IPs, private/loopback/link-local/CGNAT ranges, cloud metadata hosts, and internal TLDs; whitelisted protocol paths only; no redirects; no cookies; zero key storage; 128 KiB request body ceiling; per-IP rate limiting.
-- **Zero-Local-Dependency Cloud Attestation (`GET / PUT /attestation.json`)**: Optional `ATTESTATION_KV` binding + `ATTESTATION_WRITE_TOKEN` secret. `PUT /attestation.json` verifies the Bearer token in constant time and recomputes `snapshotSha256` before writing to KV; `GET /attestation.json` serves the latest sealed JSON publicly with `Access-Control-Allow-Origin: *` and `Cache-Control: public, max-age=300, stale-while-revalidate=3600`.
+- **Zero-Local-Dependency Cloud Attestation (`GET / PUT /attestation.json`)**: Optional `ATTESTATION_KV` binding + `ATTESTATION_WRITE_TOKEN` secret. `PUT /attestation.json` verifies the Bearer token in constant time, validates record schema (including check/candidate/task arrays) and unique `protocol:model` keys, recomputes `snapshotSha256`, verifies stored live KV snapshots by recomputing their content SHA-256, supports optimistic locking via `X-Expected-Snapshot-Sha256` (`HTTP 409 snapshot_conflict`), fails closed on corrupted or tampered KV payloads (`HTTP 409 existing_snapshot_corrupted`), and enforces a server-side snapshot shrink guard (`HTTP 409 snapshot_shrink_blocked` if an existing live snapshot has ≥ 5 unique records and the incoming payload has `< Math.ceil(existingCount * 0.5)`, unless `X-Allow-Snapshot-Shrink: 1` is explicitly sent); `GET /attestation.json` serves the latest sealed JSON publicly with `Access-Control-Allow-Origin: *` and `Cache-Control: public, max-age=300, stale-while-revalidate=3600` (or `Cache-Control: no-store` when `_ts` query or `Cache-Control: no-cache` is supplied).
 
 ## Automated Cloud Attestation (Zero Local Machine Dependency)
 
-Never fabricate snapshots. Run locally or schedule via `scripts/github-attestation.workflow.yml` (runs on GitHub-hosted `ubuntu-latest`, installs official `@anthropic-ai/claude-code`, tests all active Claude/GPT/Gemini models daily with `--claude-tracks both --sync-catalog`, publishes to Cloudflare KV via `ATTESTATION_PUBLISH_URL` + `ATTESTATION_WRITE_TOKEN`, and verifies readback SHA-256):
+Never fabricate snapshots. Run locally or schedule via `scripts/github-attestation.workflow.yml` (runs on GitHub-hosted `ubuntu-latest`, installs official `@anthropic-ai/claude-code`, tests all active Claude/GPT/Gemini models daily with `--claude-tracks both --sync-catalog`, publishes to Cloudflare KV via `ATTESTATION_PUBLISH_URL` + `ATTESTATION_WRITE_TOKEN`, and verifies readback schema and content SHA-256):
 
 ```bash
 XIUAI_VERIFY_API_KEY="YOUR_TEST_KEY" node --experimental-strip-types scripts/attestation-cron.mjs \
@@ -106,7 +106,12 @@ XIUAI_VERIFY_API_KEY="YOUR_TEST_KEY" node --experimental-strip-types scripts/att
   --out ./attestation.json
 ```
 
-Supports `--resume` to skip already-passed models and tracks incrementally.
+Built-in multi-layer snapshot safeguards prevent partial or concurrent runs from corrupting or overwriting a full live snapshot:
+- **Workflow `publish_mode` (`auto` | `dry-run` | `merge`) & Publish Serialization**: Scheduled runs always execute full `--sync-catalog` publishing. Manual `workflow_dispatch` runs with `targets` default to `dry-run` under `auto` with no publish credentials injected; use `publish_mode=merge` with non-empty `targets` for safe incremental updates. Top-level `concurrency` queues all publish-capable runs in a single serial group (`cancel-in-progress: false`) while letting dry-run runs (including `auto` with non-empty `targets`) execute concurrently.
+- **CLI targeted safety (`--no-publish`, `--merge-existing`)**: Passing `--targets` validates every `<protocol>:<model>` entry strictly and refuses bare live overwrites by default. Use `--no-publish` for local/CI dry runs, or `--merge-existing` to fetch the uncached live snapshot (verifying content SHA-256 and `endpoint` / `dubiasBaseline` parity, fail-closed on errors), replace/append only the targeted `protocol:model` entries, re-seal `snapshotSha256`, and publish with `X-Expected-Snapshot-Sha256` optimistic locking (automatically refetching and re-merging up to 2 times on `409 snapshot_conflict`).
+- **Client & Worker Shrink Guard**: Both `publishWithQualityGuard` and `worker/proxy.js` count unique `protocol:model` records before `PUT`, fail closed if existing KV data is unreadable or corrupted, and reject drastic drops (`incomingCount < Math.ceil(existingCount * 0.5)` when `existingCount >= 5`) unless `--allow-snapshot-shrink` / `X-Allow-Snapshot-Shrink: 1` is explicitly supplied.
+
+Supports `--resume` to skip already-passed models and tracks incrementally after verifying the local snapshot's content SHA-256, `endpoint`, and `dubiasBaseline`.
 
 ## Verification & Privacy Audit
 

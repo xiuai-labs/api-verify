@@ -4231,6 +4231,7 @@ describe('Attestation cron publish quality guard, Claude throttling & lane circu
     expect(stderrLogs.join('')).toContain('claude-sonnet-5-5')
 
     const methods: string[] = []
+    let storedSnapshot: string | null = null
     const overrideResult = await publishWithQualityGuard({
       orderedRecords,
       snapshot,
@@ -4239,15 +4240,27 @@ describe('Attestation cron publish quality guard, Claude throttling & lane circu
       allowAbortedPublish: true,
       fetchImpl: async (_url, init) => {
         methods.push(init?.method ?? 'GET')
-        if (init?.method === 'PUT') return new Response('ok', { status: 200 })
-        return Response.json({ snapshotSha256: snapshot.snapshotSha256 })
+        if (init?.method === 'PUT') {
+          storedSnapshot = String(init.body ?? '')
+          return new Response('ok', { status: 200 })
+        }
+        if (!storedSnapshot) {
+          return new Response(JSON.stringify({ error: { message: 'Not found' } }), {
+            status: 404,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(storedSnapshot, {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
       },
       stdout: () => {},
       stderr: () => {},
     })
     expect(overrideResult.published).toBe(true)
     expect(overrideResult.exitCode).toBe(0)
-    expect(methods).toEqual(['PUT', 'GET'])
+    expect(methods).toEqual(['GET', 'PUT', 'GET'])
   })
 
   it('applies gentler 18s-28s throttling to Claude lane and halts remaining Claude requests immediately upon aborted', async () => {
@@ -4378,7 +4391,8 @@ describe('Attestation cron publish quality guard, Claude throttling & lane circu
 
     const mockServer = createServer((req, res) => {
       const reqUrl = req.url ?? '/'
-      if (reqUrl === '/attestation.json' && req.method === 'PUT') {
+      const reqPath = new URL(reqUrl, 'http://127.0.0.1').pathname
+      if (reqPath === '/attestation.json' && req.method === 'PUT') {
         publishPutCount += 1
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true }))
@@ -4423,6 +4437,7 @@ describe('Attestation cron publish quality guard, Claude throttling & lane circu
             'api',
             '--targets',
             'anthropic:claude-opus-5-5,anthropic:claude-sonnet-5-5,anthropic:claude-opus-4-6',
+            '--allow-partial-overwrite',
             '--claude-delay-ms',
             '0',
             '--claude-jitter-ms',
@@ -5233,6 +5248,7 @@ describe('Attestation cron publish quality guard, Claude throttling & lane circu
 
     const sealed = await sealAttestationSnapshot(manifest, ordered)
     const methods: string[] = []
+    let storedSealed: string | null = null
     const publishOutcome = await publishWithQualityGuard({
       orderedRecords: ordered,
       snapshot: sealed,
@@ -5240,8 +5256,20 @@ describe('Attestation cron publish quality guard, Claude throttling & lane circu
       writeToken: 'write-token-secret',
       fetchImpl: async (_url, init) => {
         methods.push(init?.method ?? 'GET')
-        if (init?.method === 'PUT') return new Response('ok', { status: 200 })
-        return Response.json({ snapshotSha256: sealed.snapshotSha256 })
+        if (init?.method === 'PUT') {
+          storedSealed = String(init.body ?? '')
+          return new Response('ok', { status: 200 })
+        }
+        if (!storedSealed) {
+          return new Response(JSON.stringify({ error: { message: 'Not found' } }), {
+            status: 404,
+            headers: { 'content-type': 'application/json' },
+          })
+        }
+        return new Response(storedSealed, {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        })
       },
       stdout: () => {},
       stderr: () => {},
@@ -5249,7 +5277,7 @@ describe('Attestation cron publish quality guard, Claude throttling & lane circu
     expect(publishOutcome.published).toBe(true)
     expect(publishOutcome.exitCode).toBe(0)
     expect(publishOutcome.guard.abortedCount).toBe(0)
-    expect(methods).toEqual(['PUT', 'GET'])
+    expect(methods).toEqual(['GET', 'PUT', 'GET'])
 
     const standardApiRequests: string[] = []
     let publishedBody = ''
@@ -5261,14 +5289,20 @@ describe('Attestation cron publish quality guard, Claude throttling & lane circu
         bodyText += String(chunk)
       })
       req.on('end', () => {
-        if (reqUrl === '/attestation.json' && req.method === 'PUT') {
+        const reqPath = new URL(reqUrl, 'http://127.0.0.1').pathname
+        if (reqPath === '/attestation.json' && req.method === 'PUT') {
           publishPutCount += 1
           publishedBody = bodyText
           res.writeHead(200, { 'content-type': 'application/json' })
           res.end(JSON.stringify({ ok: true }))
           return
         }
-        if (reqUrl === '/attestation.json' && req.method === 'GET') {
+        if (reqPath === '/attestation.json' && req.method === 'GET') {
+          if (!publishedBody) {
+            res.writeHead(404, { 'content-type': 'application/json' })
+            res.end(JSON.stringify({ error: { message: 'Not found' } }))
+            return
+          }
           res.writeHead(200, { 'content-type': 'application/json' })
           res.end(publishedBody)
           return
@@ -5383,6 +5417,7 @@ describe('Attestation cron publish quality guard, Claude throttling & lane circu
             stubCliPath,
             '--targets',
             'anthropic:claude-haiku-5-5,anthropic:claude-haiku-4-5',
+            '--allow-partial-overwrite',
             '--claude-delay-ms',
             '0',
             '--claude-jitter-ms',
@@ -5613,7 +5648,8 @@ describe('Attestation cron publish quality guard, Claude throttling & lane circu
 
     const mockServer = createServer((req, res) => {
       const reqUrl = req.url ?? '/'
-      if (reqUrl === '/attestation.json' && req.method === 'PUT') {
+      const reqPath = new URL(reqUrl, 'http://127.0.0.1').pathname
+      if (reqPath === '/attestation.json' && req.method === 'PUT') {
         publishPutCount += 1
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(JSON.stringify({ ok: true }))
@@ -5655,6 +5691,7 @@ describe('Attestation cron publish quality guard, Claude throttling & lane circu
             'api',
             '--targets',
             'anthropic:claude-opus-5-5,anthropic:claude-haiku-5-5',
+            '--allow-partial-overwrite',
             '--claude-delay-ms',
             '0',
             '--claude-jitter-ms',

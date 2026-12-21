@@ -1,6 +1,7 @@
 import { classifyProviderGroup, mergeDualTrackAttestationRecord, reportToAttestationRecord, stripRecordTracks, trackStatusPriority, } from "./attestation.js";
 import { extractBaselineMeta } from "./layer3-fingerprint.js";
 import { sleepWithSignal } from "./protocols.js";
+export { buildUncachedSnapshotUrl, collectAbortedAttestationModels, countUniqueRecordKeys, evaluatePublishQualityGuard, evaluateSnapshotShrinkGuard, fetchExistingAttestationSnapshot, findDuplicateRecordKeys, mergeAttestationRecords, parseAttestationTargets, publishAttestationSnapshot, publishWithQualityGuard, SNAPSHOT_EXPECTED_SHA256_HEADER, SNAPSHOT_SHRINK_MIN_EXISTING_RECORDS, SNAPSHOT_SHRINK_MIN_RATIO, SNAPSHOT_SHRINK_OVERRIDE_HEADER, SUPPORTED_ATTESTATION_PROTOCOLS, sealMergedAttestationSnapshot, validateCronPublishConfig, validateResumeAttestationSnapshot, } from "./snapshot-guard.js";
 export const DEFAULT_INTER_MODEL_DELAY_MS = 4500;
 export const DEFAULT_INTER_MODEL_JITTER_MS = 3500;
 export const DEFAULT_CLAUDE_DELAY_MS = 18000;
@@ -57,49 +58,6 @@ export function computeLaneDelayMs(laneName, config, randomFn = Math.random) {
         : (config.jitterMs ?? DEFAULT_INTER_MODEL_JITTER_MS));
     const jitter = jitterMs > 0 ? Math.floor(randomFn() * (jitterMs + 1)) : 0;
     return baseDelayMs + jitter;
-}
-export function collectAbortedAttestationModels(records) {
-    const aborted = [];
-    for (const record of records) {
-        const tracks = [];
-        if (record.overallStatus === 'aborted') {
-            tracks.push(`overall:${record.clientTrack ?? 'standard-api'}`);
-        }
-        if (record.tracks?.['claude-code']?.overallStatus === 'aborted') {
-            tracks.push('claude-code');
-        }
-        if (record.tracks?.['standard-api']?.overallStatus === 'aborted') {
-            tracks.push('standard-api');
-        }
-        if (tracks.length > 0) {
-            aborted.push({
-                model: record.model,
-                protocol: record.protocol,
-                tracks: [...new Set(tracks)],
-            });
-        }
-    }
-    return aborted;
-}
-export function evaluatePublishQualityGuard(records, options = {}) {
-    const abortedModels = collectAbortedAttestationModels(records);
-    const abortedCount = abortedModels.length;
-    const allowAbortedPublish = Boolean(options.allowAbortedPublish);
-    const allowed = abortedCount === 0 || allowAbortedPublish;
-    const modelList = abortedModels
-        .map((entry) => `${entry.model} (${entry.tracks.join(', ')})`)
-        .join('; ');
-    const diagnostic = abortedCount === 0
-        ? 'Publish quality guard passed: 0 aborted model(s).'
-        : allowed
-            ? `Publish quality guard override (--allow-aborted-publish): proceeding with ${abortedCount} aborted model(s): ${modelList}.`
-            : `Publish blocked by quality guard: ${abortedCount} aborted model(s) detected [${modelList}]. Refusing to overwrite live KV snapshot (pass --allow-aborted-publish to override).`;
-    return {
-        allowed,
-        abortedCount,
-        abortedModels,
-        diagnostic,
-    };
 }
 export function isClientRestrictionCircuitBreak(circuitBreak) {
     return circuitBreak?.kind === 'non_cc_toggle_required';
@@ -358,62 +316,4 @@ export async function runProviderLane(params) {
             break;
         }
     }
-}
-export async function publishAttestationSnapshot(publishUrl, writeToken, snapshot, fetchImpl = fetch, stdout = (msg) => {
-    process.stdout.write(msg);
-}) {
-    const payloadText = `${JSON.stringify(snapshot, null, 2)}\n`;
-    const putResp = await fetchImpl(publishUrl, {
-        method: 'PUT',
-        headers: {
-            Authorization: `Bearer ${writeToken}`,
-            'Content-Type': 'application/json; charset=utf-8',
-        },
-        body: payloadText,
-    });
-    if (!putResp.ok) {
-        const detail = (await putResp.text()).slice(0, 300);
-        throw new Error(`Publish PUT ${publishUrl} failed (HTTP ${putResp.status}): ${detail}`);
-    }
-    const getResp = await fetchImpl(publishUrl, {
-        method: 'GET',
-        headers: { Accept: 'application/json', 'Cache-Control': 'no-cache' },
-    });
-    if (!getResp.ok) {
-        throw new Error(`Publish readback GET ${publishUrl} failed (HTTP ${getResp.status})`);
-    }
-    const readback = (await getResp.json());
-    if (readback?.snapshotSha256 !== snapshot.snapshotSha256) {
-        throw new Error(`Publish readback SHA-256 mismatch: expected ${snapshot.snapshotSha256}, got ${readback?.snapshotSha256 ?? 'missing'}`);
-    }
-    stdout(`Published and verified live snapshot at ${publishUrl} (SHA-256: ${snapshot.snapshotSha256})\n`);
-}
-export async function publishWithQualityGuard(params) {
-    const stdout = params.stdout ??
-        ((msg) => {
-            process.stdout.write(msg);
-        });
-    const stderr = params.stderr ??
-        ((msg) => {
-            process.stderr.write(msg);
-        });
-    const guard = evaluatePublishQualityGuard(params.orderedRecords, {
-        allowAbortedPublish: params.allowAbortedPublish,
-    });
-    if (!guard.allowed) {
-        stderr(`${guard.diagnostic}\n`);
-        return { published: false, exitCode: 1, guard };
-    }
-    if (guard.abortedCount > 0) {
-        stderr(`${guard.diagnostic}\n`);
-    }
-    if (params.publishUrl && params.writeToken) {
-        await publishAttestationSnapshot(params.publishUrl, params.writeToken, params.snapshot, params.fetchImpl ?? fetch, stdout);
-        return { published: true, exitCode: 0, guard };
-    }
-    if (params.publishUrl && !params.writeToken) {
-        stderr('Skipping cloud publish: ATTESTATION_WRITE_TOKEN is not set.\n');
-        return { published: false, exitCode: 1, guard };
-    }
-    return { published: false, exitCode: 0, guard };
 }

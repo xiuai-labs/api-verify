@@ -1,5 +1,6 @@
 import type { DubiasManifest } from './dubias/index.js';
-import type { ApiProtocol, AttestationModelRecord, AttestationTrackRecord, CircuitBreakInfo, ClientTrack, PublicAttestationSnapshot } from './types.js';
+import type { ApiProtocol, AttestationModelRecord, AttestationTrackRecord, CircuitBreakInfo, ClientTrack } from './types.js';
+export { type AbortedAttestationModel, buildUncachedSnapshotUrl, type CronPublishConfigInput, type CronPublishConfigValidation, type CronPublishMode, collectAbortedAttestationModels, countUniqueRecordKeys, type ExistingSnapshotFetchResult, evaluatePublishQualityGuard, evaluateSnapshotShrinkGuard, fetchExistingAttestationSnapshot, findDuplicateRecordKeys, mergeAttestationRecords, type PublishQualityGuardResult, parseAttestationTargets, publishAttestationSnapshot, publishWithQualityGuard, type ResumeSnapshotValidationResult, SNAPSHOT_EXPECTED_SHA256_HEADER, SNAPSHOT_SHRINK_MIN_EXISTING_RECORDS, SNAPSHOT_SHRINK_MIN_RATIO, SNAPSHOT_SHRINK_OVERRIDE_HEADER, type SnapshotShrinkGuardResult, SUPPORTED_ATTESTATION_PROTOCOLS, sealMergedAttestationSnapshot, validateCronPublishConfig, validateResumeAttestationSnapshot, } from './snapshot-guard.js';
 export declare const DEFAULT_INTER_MODEL_DELAY_MS = 4500;
 export declare const DEFAULT_INTER_MODEL_JITTER_MS = 3500;
 export declare const DEFAULT_CLAUDE_DELAY_MS = 18000;
@@ -12,27 +13,12 @@ export type LaneDelayConfig = {
     readonly claudeDelayMs?: number;
     readonly claudeJitterMs?: number;
 };
-export type AbortedAttestationModel = {
-    readonly model: string;
-    readonly protocol: ApiProtocol;
-    readonly tracks: readonly string[];
-};
-export type PublishQualityGuardResult = {
-    readonly allowed: boolean;
-    readonly abortedCount: number;
-    readonly abortedModels: readonly AbortedAttestationModel[];
-    readonly diagnostic: string;
-};
 export type LaneTargetItem = {
     readonly protocol: ApiProtocol;
     readonly model: string;
 };
 export declare function parseNonNegativeInt(raw: unknown, fallback: number): number;
 export declare function computeLaneDelayMs(laneName: string, config: LaneDelayConfig, randomFn?: () => number): number;
-export declare function collectAbortedAttestationModels(records: readonly AttestationModelRecord[]): readonly AbortedAttestationModel[];
-export declare function evaluatePublishQualityGuard(records: readonly AttestationModelRecord[], options?: {
-    readonly allowAbortedPublish?: boolean;
-}): PublishQualityGuardResult;
 export declare function isClientRestrictionCircuitBreak(circuitBreak: Pick<CircuitBreakInfo, 'kind'> | null | undefined): boolean;
 export declare function makeClientRestrictedSkippedTrackRecord(manifest: DubiasManifest, baseUrl: string, item: LaneTargetItem, clientTrack: ClientTrack, durationMs: number, reason?: string): Promise<AttestationTrackRecord>;
 export declare function makeAbortedTrackRecord(manifest: DubiasManifest, baseUrl: string, item: LaneTargetItem, clientTrack: ClientTrack, reason: string): Promise<AttestationTrackRecord>;
@@ -52,18 +38,3 @@ export declare function runProviderLane(params: {
     readonly waitCooldown?: (ms: number) => Promise<void>;
     readonly log?: (msg: string) => void;
 }): Promise<void>;
-export declare function publishAttestationSnapshot(publishUrl: string, writeToken: string, snapshot: PublicAttestationSnapshot, fetchImpl?: typeof fetch, stdout?: (msg: string) => void): Promise<void>;
-export declare function publishWithQualityGuard(params: {
-    readonly orderedRecords: readonly AttestationModelRecord[];
-    readonly snapshot: PublicAttestationSnapshot;
-    readonly publishUrl: string;
-    readonly writeToken: string;
-    readonly allowAbortedPublish?: boolean;
-    readonly fetchImpl?: typeof fetch;
-    readonly stdout?: (msg: string) => void;
-    readonly stderr?: (msg: string) => void;
-}): Promise<{
-    readonly published: boolean;
-    readonly exitCode: number;
-    readonly guard: PublishQualityGuardResult;
-}>;

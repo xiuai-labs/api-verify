@@ -31,9 +31,9 @@ const {
   decodeCompressedDetector,
   extractBaselineMeta,
   isClientRestrictionCircuitBreak,
-  isValidAttestationSnapshot,
   makeAbortedTrackRecord,
   makeClientRestrictedSkippedTrackRecord,
+  parseAttestationTargets,
   parseNonNegativeInt,
   publishWithQualityGuard,
   renderPromptToBitmapPng,
@@ -44,6 +44,8 @@ const {
   selectThreeFamilyTextTargets,
   sleepWithSignal,
   stripRecordTracks,
+  validateCronPublishConfig,
+  validateResumeAttestationSnapshot,
   XIUAI_DEFAULT_ATTESTATION_TARGETS,
 } = coreMod
 
@@ -73,18 +75,38 @@ async function loadTargetsFromCatalog(catalogUrl) {
   return selected
 }
 
-async function readResumeRecords(outPath) {
+async function readResumeRecords(outPath, { endpoint, manifest }) {
+  let rawText
   try {
-    const parsed = JSON.parse(await readFile(outPath, 'utf8'))
-    if (!isValidAttestationSnapshot(parsed) || parsed.status !== 'live') return new Map()
-    const map = new Map()
-    for (const record of parsed.records) {
-      map.set(`${record.protocol}:${record.model}`, record)
+    rawText = await readFile(outPath, 'utf8')
+  } catch (error) {
+    if (error && typeof error === 'object' && 'code' in error && error.code === 'ENOENT') {
+      return new Map()
     }
-    return map
-  } catch {
+    const detail = error instanceof Error ? error.message : String(error)
+    process.stderr.write(
+      `[resume warn] Ignoring local resume snapshot at ${outPath}: failed to read file (${detail}).\n`,
+    )
     return new Map()
   }
+  let parsed
+  try {
+    parsed = JSON.parse(rawText)
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error)
+    process.stderr.write(
+      `[resume warn] Ignoring local resume snapshot at ${outPath}: invalid JSON (${detail}).\n`,
+    )
+    return new Map()
+  }
+  const validated = await validateResumeAttestationSnapshot(parsed, { endpoint, manifest })
+  if (!validated.ok) {
+    process.stderr.write(
+      `[resume warn] Ignoring local resume snapshot at ${outPath}: ${validated.reason}\n`,
+    )
+    return new Map()
+  }
+  return new Map(validated.records)
 }
 
 async function makeFailureTrackRecord(manifest, baseUrl, item, clientTrack, durationMs, errMsg) {
@@ -139,7 +161,11 @@ async function main() {
       'claude-tracks': { type: 'string', default: 'both' },
       'claude-cli-path': { type: 'string' },
       'publish-url': { type: 'string' },
+      'no-publish': { type: 'boolean', default: false },
+      'merge-existing': { type: 'boolean', default: false },
+      'allow-partial-overwrite': { type: 'boolean', default: false },
       'allow-aborted-publish': { type: 'boolean', default: false },
+      'allow-snapshot-shrink': { type: 'boolean', default: false },
       'with-ec2': { type: 'boolean', default: false },
       resume: { type: 'boolean', default: false },
       'init-pending': { type: 'boolean', default: false },
@@ -174,6 +200,15 @@ async function main() {
     DEFAULT_TRANSIENT_RETRY_COOLDOWN_MS,
   )
   const allowAbortedPublish = Boolean(values['allow-aborted-publish'])
+  const allowPartialOverwrite = Boolean(values['allow-partial-overwrite'])
+  const allowSnapshotShrink = Boolean(values['allow-snapshot-shrink'])
+  const noPublish = Boolean(values['no-publish'])
+  const mergeExisting = Boolean(values['merge-existing'])
+  const syncCatalog = Boolean(values['sync-catalog'])
+  const hasTargets = values.targets !== undefined
+  const rawTargets = values.targets ?? ''
+  const publishUrl = (values['publish-url'] ?? process.env.ATTESTATION_PUBLISH_URL ?? '').trim()
+  const writeToken = (process.env.ATTESTATION_WRITE_TOKEN ?? '').trim()
   const withEc2 = Boolean(values['with-ec2'])
   const waitLaneGap = async (laneName) => {
     const total = computeLaneDelayMs(laneName, delayConfig)
@@ -190,6 +225,30 @@ async function main() {
     await writeFile(outPath, `${JSON.stringify(pending, null, 2)}\n`, 'utf8')
     process.stdout.write(`Wrote pending attestation schema (0 fabricated rows) to ${outPath}\n`)
     return
+  }
+
+  let parsedTargets = []
+  if (hasTargets) {
+    try {
+      parsedTargets = parseAttestationTargets(rawTargets)
+    } catch (error) {
+      console.error(error instanceof Error ? error.message : String(error))
+      process.exit(1)
+    }
+  }
+
+  const publishConfig = validateCronPublishConfig({
+    hasTargets,
+    syncCatalog,
+    publishUrl,
+    writeToken,
+    noPublish,
+    mergeExisting,
+    allowPartialOverwrite,
+  })
+  if (!publishConfig.ok) {
+    console.error(publishConfig.reason)
+    process.exit(1)
   }
 
   const apiKey = process.env.XIUAI_VERIFY_API_KEY ?? process.env.API_VERIFY_KEY ?? ''
@@ -226,19 +285,15 @@ async function main() {
   )
   const tokenizerBank = JSON.parse(await readFile(join(DATA_DIR, 'tokenizer-bank.json'), 'utf8'))
 
-  const targetList = values.targets
-    ? values.targets
-        .split(',')
-        .map((entry) => {
-          const [protocol, model] = entry.split(':')
-          return { protocol: protocol?.trim() ?? 'openai-chat', model: model?.trim() ?? '' }
-        })
-        .filter((item) => item.model)
-    : values['sync-catalog']
+  const targetList = hasTargets
+    ? parsedTargets
+    : syncCatalog
       ? await loadTargetsFromCatalog(values['catalog-url'])
       : [...XIUAI_DEFAULT_ATTESTATION_TARGETS]
 
-  const existingRecords = values.resume ? await readResumeRecords(outPath) : new Map()
+  const existingRecords = values.resume
+    ? await readResumeRecords(outPath, { endpoint: values['base-url'], manifest })
+    : new Map()
   const resultsByKey = new Map()
 
   const lanes = new Map([
@@ -396,15 +451,29 @@ async function main() {
     `Sealed ${orderedRecords.length} live attestation record(s) across parallel provider lanes to ${outPath} (SHA-256: ${snapshot.snapshotSha256})\n`,
   )
 
-  const publishUrl = values['publish-url'] ?? process.env.ATTESTATION_PUBLISH_URL ?? ''
-  const writeToken = process.env.ATTESTATION_WRITE_TOKEN ?? ''
   const publishOutcome = await publishWithQualityGuard({
     orderedRecords,
     snapshot,
-    publishUrl,
-    writeToken,
+    publishUrl: noPublish ? '' : publishUrl,
+    writeToken: noPublish ? '' : writeToken,
+    manifest,
+    isPartialTargets: hasTargets,
+    noPublish,
+    mergeExisting,
+    allowPartialOverwrite,
     allowAbortedPublish,
+    allowSnapshotShrink,
   })
+  if (publishOutcome.published && publishOutcome.publishedSnapshot && mergeExisting) {
+    await writeFile(
+      outPath,
+      `${JSON.stringify(publishOutcome.publishedSnapshot, null, 2)}\n`,
+      'utf8',
+    )
+    process.stdout.write(
+      `Updated ${outPath} with merged ${publishOutcome.publishedSnapshot.records.length}-record live snapshot (SHA-256: ${publishOutcome.publishedSnapshot.snapshotSha256})\n`,
+    )
+  }
   if (publishOutcome.exitCode !== 0) {
     process.exit(publishOutcome.exitCode)
   }

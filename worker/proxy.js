@@ -4,6 +4,13 @@ const MAX_BODY_BYTES = 128 * 1024
 const MAX_ATTESTATION_BYTES = 2 * 1024 * 1024
 const ATTESTATION_KV_KEY = 'attestation:latest:v1'
 const ATTESTATION_SCHEMAS = new Set(['xiuai-public-attestation-v1', 'xiuai-api-attestation-v1'])
+export const SNAPSHOT_SHRINK_MIN_EXISTING_RECORDS = 5
+export const SNAPSHOT_SHRINK_MIN_RATIO = 0.5
+export const SNAPSHOT_SHRINK_OVERRIDE_HEADER = 'X-Allow-Snapshot-Shrink'
+export const SNAPSHOT_EXPECTED_SHA256_HEADER = 'X-Expected-Snapshot-Sha256'
+const ATTESTATION_PROTOCOLS = new Set(['anthropic', 'openai-responses', 'openai-chat', 'gemini'])
+const ATTESTATION_CHECK_STATUSES = new Set(['pass', 'warn', 'fail', 'skip', 'aborted'])
+const ATTESTATION_TRACK_KEYS = new Set(['claude-code', 'standard-api'])
 const PREFLIGHT_MAX_AGE = '7200'
 const RATE_WINDOW_MS = 60_000
 const DEFAULT_RATE_LIMIT_PER_MIN = 90
@@ -208,6 +215,124 @@ async function readLimitedText(request, maxBytes) {
   return text
 }
 
+function isValidAttestationCheckItem(item) {
+  return (
+    isObject(item) &&
+    typeof item.id === 'string' &&
+    item.id.trim().length > 0 &&
+    typeof item.layer === 'string' &&
+    item.layer.trim().length > 0 &&
+    typeof item.title === 'string' &&
+    typeof item.status === 'string' &&
+    ATTESTATION_CHECK_STATUSES.has(item.status) &&
+    typeof item.summary === 'string'
+  )
+}
+
+function isValidFingerprintCandidate(item) {
+  return (
+    isObject(item) &&
+    typeof item.model === 'string' &&
+    item.model.trim().length > 0 &&
+    typeof item.score === 'number' &&
+    Number.isFinite(item.score) &&
+    (item.probability === null ||
+      (typeof item.probability === 'number' && Number.isFinite(item.probability)))
+  )
+}
+
+function isValidSanityTaskSummary(item) {
+  return (
+    isObject(item) &&
+    typeof item.id === 'string' &&
+    item.id.trim().length > 0 &&
+    typeof item.title === 'string' &&
+    typeof item.status === 'string' &&
+    ATTESTATION_CHECK_STATUSES.has(item.status) &&
+    typeof item.summary === 'string'
+  )
+}
+
+function isValidAttestationTrackRecord(record) {
+  return (
+    isObject(record) &&
+    typeof record.model === 'string' &&
+    record.model.trim().length > 0 &&
+    typeof record.protocol === 'string' &&
+    ATTESTATION_PROTOCOLS.has(record.protocol.trim()) &&
+    typeof record.checkedAt === 'string' &&
+    record.checkedAt.trim().length > 0 &&
+    Number.isFinite(Date.parse(record.checkedAt)) &&
+    typeof record.overallStatus === 'string' &&
+    ATTESTATION_CHECK_STATUSES.has(record.overallStatus) &&
+    typeof record.reportSha256 === 'string' &&
+    /^[0-9a-f]{64}$/iu.test(record.reportSha256) &&
+    Array.isArray(record.l1Checks) &&
+    record.l1Checks.every(isValidAttestationCheckItem) &&
+    Array.isArray(record.l2Checks) &&
+    record.l2Checks.every(isValidAttestationCheckItem) &&
+    Array.isArray(record.l3Checks) &&
+    record.l3Checks.every(isValidAttestationCheckItem) &&
+    Array.isArray(record.l3TopCandidates) &&
+    record.l3TopCandidates.every(isValidFingerprintCandidate) &&
+    Array.isArray(record.l4Tasks) &&
+    record.l4Tasks.every(isValidSanityTaskSummary)
+  )
+}
+
+function isValidAttestationRecord(record) {
+  if (!isValidAttestationTrackRecord(record)) return false
+  if (record.tracks !== undefined) {
+    if (!isObject(record.tracks)) return false
+    const entries = Object.entries(record.tracks)
+    if (entries.length === 0) return false
+    const expectedProtocol = record.protocol.trim()
+    const expectedModel = record.model.trim()
+    for (const [trackKey, trackRecord] of entries) {
+      if (!ATTESTATION_TRACK_KEYS.has(trackKey)) return false
+      if (!isValidAttestationTrackRecord(trackRecord)) return false
+      if (
+        trackRecord.protocol.trim() !== expectedProtocol ||
+        trackRecord.model.trim() !== expectedModel
+      ) {
+        return false
+      }
+    }
+  }
+  return true
+}
+
+function countUniqueAttestationRecords(records) {
+  const keys = new Set()
+  for (const record of records) {
+    if (
+      !isObject(record) ||
+      typeof record.protocol !== 'string' ||
+      typeof record.model !== 'string'
+    ) {
+      continue
+    }
+    const protocol = record.protocol.trim()
+    const model = record.model.trim()
+    if (!protocol || !model) continue
+    keys.add(`${protocol}:${model}`)
+  }
+  return keys.size
+}
+
+async function computeUnsignedSnapshotSha256(payload) {
+  const unsigned = {
+    schema: payload.schema,
+    status: payload.status,
+    generatedAt: payload.generatedAt,
+    cadenceHours: payload.cadenceHours,
+    endpoint: payload.endpoint,
+    dubiasBaseline: payload.dubiasBaseline,
+    records: payload.records,
+  }
+  return sha256HexString(JSON.stringify(unsigned))
+}
+
 async function validateAttestationPayload(payload) {
   if (!isObject(payload)) return 'Snapshot payload must be a JSON object.'
   if (typeof payload.schema !== 'string' || !ATTESTATION_SCHEMAS.has(payload.schema)) {
@@ -216,6 +341,17 @@ async function validateAttestationPayload(payload) {
   if (payload.status !== 'live') return 'Only live attestation snapshots may be published.'
   if (!Array.isArray(payload.records) || payload.records.length === 0) {
     return 'Attestation snapshot must include at least one record.'
+  }
+  const seenKeys = new Set()
+  for (const record of payload.records) {
+    if (!isValidAttestationRecord(record)) {
+      return 'Attestation snapshot contains an invalid record entry.'
+    }
+    const key = `${record.protocol.trim()}:${record.model.trim()}`
+    if (seenKeys.has(key)) {
+      return `Attestation snapshot contains duplicate record key "${key}".`
+    }
+    seenKeys.add(key)
   }
   if (
     typeof payload.snapshotSha256 !== 'string' ||
@@ -226,20 +362,111 @@ async function validateAttestationPayload(payload) {
   if (!isObject(payload.dubiasBaseline) || typeof payload.endpoint !== 'string') {
     return 'Missing dubiasBaseline or endpoint metadata.'
   }
-  const unsigned = {
-    schema: payload.schema,
-    status: payload.status,
-    generatedAt: payload.generatedAt,
-    cadenceHours: payload.cadenceHours,
-    endpoint: payload.endpoint,
-    dubiasBaseline: payload.dubiasBaseline,
-    records: payload.records,
-  }
-  const computed = await sha256HexString(JSON.stringify(unsigned))
+  const computed = await computeUnsignedSnapshotSha256(payload)
   if (computed !== payload.snapshotSha256) {
     return 'snapshotSha256 does not match the serialized snapshot payload.'
   }
   return null
+}
+
+async function parseAndVerifyStoredSnapshot(existingRaw) {
+  if (!existingRaw) return { state: 'empty' }
+  let existing
+  try {
+    existing = JSON.parse(existingRaw)
+  } catch {
+    return { state: 'corrupted', reason: 'invalid JSON' }
+  }
+  const isValidStoredEnvelope =
+    isObject(existing) &&
+    typeof existing.schema === 'string' &&
+    ATTESTATION_SCHEMAS.has(existing.schema) &&
+    (existing.status === 'live' || existing.status === 'pending_first_run') &&
+    Array.isArray(existing.records)
+  if (!isValidStoredEnvelope) {
+    return { state: 'corrupted', reason: 'invalid structure' }
+  }
+  if (existing.status === 'pending_first_run') {
+    return { state: 'pending', snapshot: existing }
+  }
+  const uniqueCount = countUniqueAttestationRecords(existing.records)
+  if (existing.records.length === 0 || uniqueCount === 0) {
+    return { state: 'corrupted', reason: 'no valid records' }
+  }
+  const storedSha256 =
+    typeof existing.snapshotSha256 === 'string' ? existing.snapshotSha256.trim().toLowerCase() : ''
+  if (!/^[0-9a-f]{64}$/u.test(storedSha256)) {
+    return { state: 'corrupted', reason: 'malformed snapshotSha256' }
+  }
+  const computedSha256 = await computeUnsignedSnapshotSha256(existing)
+  if (computedSha256 !== storedSha256) {
+    return {
+      state: 'corrupted',
+      reason: `snapshotSha256 mismatch (stored=${storedSha256}, computed=${computedSha256})`,
+    }
+  }
+  return {
+    state: 'live',
+    snapshot: existing,
+    snapshotSha256: storedSha256,
+    uniqueCount,
+  }
+}
+
+function evaluateOptimisticLock(storedState, request) {
+  const expectedSha256 = (request.headers.get(SNAPSHOT_EXPECTED_SHA256_HEADER) ?? '')
+    .trim()
+    .toLowerCase()
+  if (!expectedSha256) return null
+  if (storedState.state !== 'live') {
+    const stateDesc =
+      storedState.state === 'corrupted'
+        ? `corrupted (${storedState.reason})`
+        : storedState.state === 'empty'
+          ? 'missing'
+          : storedState.state
+    return {
+      expectedSha256,
+      existingSha256: null,
+      message: `Optimistic lock conflict: existing KV snapshot is ${stateDesc} and cannot satisfy ${SNAPSHOT_EXPECTED_SHA256_HEADER} ${expectedSha256}.`,
+    }
+  }
+  if (storedState.snapshotSha256 !== expectedSha256) {
+    return {
+      expectedSha256,
+      existingSha256: storedState.snapshotSha256,
+      message: `Optimistic lock conflict: expected existing snapshotSha256 ${expectedSha256}, but live KV snapshot is ${storedState.snapshotSha256}. Refetch the latest snapshot and re-merge before retrying.`,
+    }
+  }
+  return null
+}
+
+function evaluateServerShrinkGuard(storedState, incomingRecords, request) {
+  if (storedState.state === 'empty' || storedState.state === 'pending') return null
+  const allowShrink = (request.headers.get(SNAPSHOT_SHRINK_OVERRIDE_HEADER) ?? '').trim() === '1'
+  const incomingCount = countUniqueAttestationRecords(incomingRecords)
+  if (storedState.state === 'corrupted') {
+    if (allowShrink) return null
+    return {
+      code: 'existing_snapshot_corrupted',
+      existingCount: null,
+      incomingCount,
+      minRequiredCount: null,
+      message: `Existing attestation snapshot in KV is corrupted (${storedState.reason}). Refusing to overwrite without explicit ${SNAPSHOT_SHRINK_OVERRIDE_HEADER}: 1 recovery header.`,
+    }
+  }
+  const existingCount = storedState.uniqueCount
+  if (existingCount < SNAPSHOT_SHRINK_MIN_EXISTING_RECORDS) return null
+  const minRequiredCount = Math.ceil(existingCount * SNAPSHOT_SHRINK_MIN_RATIO)
+  if (incomingCount >= minRequiredCount) return null
+  if (allowShrink) return null
+  return {
+    code: 'snapshot_shrink_blocked',
+    existingCount,
+    incomingCount,
+    minRequiredCount,
+    message: `Snapshot shrink guard blocked overwrite: incoming snapshot has ${incomingCount} unique record(s), below minimum ${minRequiredCount} required to replace existing ${existingCount}-record live snapshot. Use --merge-existing for targeted updates or send ${SNAPSHOT_SHRINK_OVERRIDE_HEADER}: 1 to force overwrite.`,
+  }
 }
 
 async function handleAttestationRoute(request, options) {
@@ -247,7 +474,8 @@ async function handleAttestationRoute(request, options) {
   const publicHeaders = {
     'Access-Control-Allow-Origin': '*',
     'Access-Control-Allow-Methods': 'GET, PUT, OPTIONS',
-    'Access-Control-Allow-Headers': 'authorization, content-type',
+    'Access-Control-Allow-Headers':
+      'authorization, cache-control, content-type, x-allow-snapshot-shrink, x-expected-snapshot-sha256',
     'X-Content-Type-Options': 'nosniff',
   }
 
@@ -275,18 +503,24 @@ async function handleAttestationRoute(request, options) {
         { status: 404, headers: { ...publicHeaders, 'Cache-Control': 'no-store' } },
       )
     }
+    const requestUrl = new URL(request.url)
+    const requestCacheControl = (request.headers.get('cache-control') ?? '').toLowerCase()
+    const bypassCache =
+      requestUrl.searchParams.has('_ts') || requestCacheControl.includes('no-cache')
     return new Response(stored, {
       status: 200,
       headers: {
         ...publicHeaders,
         'Content-Type': 'application/json; charset=utf-8',
-        'Cache-Control': 'public, max-age=300, stale-while-revalidate=3600',
+        'Cache-Control': bypassCache
+          ? 'no-store'
+          : 'public, max-age=300, stale-while-revalidate=3600',
       },
     })
   }
 
   if (request.method === 'PUT') {
-    if (!kv || typeof kv.put !== 'function') {
+    if (!kv || typeof kv.put !== 'function' || typeof kv.get !== 'function') {
       return Response.json(
         { error: { message: 'Attestation store is not configured.' } },
         { status: 503, headers: { ...publicHeaders, 'Cache-Control': 'no-store' } },
@@ -317,6 +551,41 @@ async function handleAttestationRoute(request, options) {
         return Response.json(
           { error: { message: validationError } },
           { status: 400, headers: { ...publicHeaders, 'Cache-Control': 'no-store' } },
+        )
+      }
+      const existingRaw = await kv.get(ATTESTATION_KV_KEY, 'text')
+      const storedState = await parseAndVerifyStoredSnapshot(existingRaw)
+      const lockConflict = evaluateOptimisticLock(storedState, request)
+      if (lockConflict) {
+        return Response.json(
+          {
+            error: {
+              code: 'snapshot_conflict',
+              message: lockConflict.message,
+            },
+            expectedSha256: lockConflict.expectedSha256,
+            existingSha256: lockConflict.existingSha256,
+          },
+          { status: 409, headers: { ...publicHeaders, 'Cache-Control': 'no-store' } },
+        )
+      }
+      const shrinkBlocked = evaluateServerShrinkGuard(storedState, parsed.records, request)
+      if (shrinkBlocked) {
+        return Response.json(
+          {
+            error: {
+              code: shrinkBlocked.code,
+              message: shrinkBlocked.message,
+            },
+            ...(shrinkBlocked.existingCount !== null
+              ? { existingCount: shrinkBlocked.existingCount }
+              : {}),
+            incomingCount: shrinkBlocked.incomingCount,
+            ...(shrinkBlocked.minRequiredCount !== null
+              ? { minRequiredCount: shrinkBlocked.minRequiredCount }
+              : {}),
+          },
+          { status: 409, headers: { ...publicHeaders, 'Cache-Control': 'no-store' } },
         )
       }
       const normalized = `${JSON.stringify(parsed, null, 2)}\n`
