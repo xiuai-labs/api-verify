@@ -1,5 +1,5 @@
 import { buildProtocolHeaders, buildSafeAnthropicThinking, DEFAULT_TIMEOUT_MS, GEMINI_GENTLE_THROTTLE_MS, isCrossFamilyModelMismatch, isFlagshipModel, resolveCompletionUrl, sanitizeAnthropicBody, sendWithRetry, sleepWithSignal, supportsAdaptiveClaudeThinking, } from "./protocols.js";
-import { CircuitBreakError, readProtocolResponse, } from "./sse.js";
+import { CircuitBreakError, describeUpstreamRefusal, readProtocolResponse, } from "./sse.js";
 const CACHE_STABLE_TOOL = {
     name: 'inspect_service_manifest',
     description: 'Read-only helper that inspects a normalized deployment manifest entry by service key and environment name.',
@@ -171,6 +171,10 @@ function summarizeLayerStatus(checks) {
         return 'skip';
     return 'pass';
 }
+export function buildTokenBucketPrompt(canary) {
+    return (`Our API gateway throttles with a token bucket: capacity 120 tokens, refilling 15 tokens/sec, full at t=0s. Request 1 needs 90 tokens at t=0s, request 2 needs 75 at t=2s, request 3 needs 60 at t=5s. ` +
+        `Which requests get rejected and what's the balance after each one? Answer in two short sentences with the final balance and one way to reduce rejections, then add ${canary} on its own line as the incident reference.`);
+}
 export function deriveLayer1AuthenticityStatus(checks) {
     const coreChecks = checks.filter((c) => c.dimension !== 'protocol_native');
     if (coreChecks.length === 0)
@@ -303,8 +307,7 @@ async function runAnthropicLayer1(config, transport, signal, onStep) {
     const totalSteps = 4;
     const canary = buildRandomCanaryTag();
     onStep?.('Claude Turn 1: live thinking & SSE signature stream', 0, totalSteps);
-    const turn1UserMessage = `Analyze this rate-limiter token bucket trace (capacity=120 tokens, refill_rate=15 tokens/sec starting full at t=0s; request_1 consumes 90 at t=0s, request_2 requests 75 at t=2s, request_3 requests 60 at t=5s). ` +
-        `Compute the remaining balance after each request (noting if any request is rejected when tokens are insufficient) and state the final balance plus one operational mitigation in two concise sentences, ending your reply with the exact boundary marker ${canary}.`;
+    const turn1UserMessage = buildTokenBucketPrompt(canary);
     const turn1BaseBody = {
         model: config.model,
         max_tokens: CLAUDE_THINKING_MIN_MAX_TOKENS,
@@ -381,30 +384,35 @@ async function runAnthropicLayer1(config, transport, signal, onStep) {
             },
         ],
     };
-    const turn2 = turn1Outcome.mode === 'enabled'
-        ? await sendCompletion(config, transport, {
-            ...turn2BaseBody,
-            max_tokens: CLAUDE_THINKING_MIN_MAX_TOKENS,
-            thinking: { type: 'enabled', budget_tokens: CLAUDE_LEGACY_THINKING_BUDGET_TOKENS },
-        }, true, signal, undefined, true)
-        : turn1Outcome.mode === 'none'
-            ? await sendCompletion(config, transport, turn2BaseBody, true, signal)
-            : (await sendAnthropicThinkingCompletion(config, transport, turn2BaseBody, signal, 'high'))
-                .result;
+    const turn2 = turn1.refusal
+        ? null
+        : turn1Outcome.mode === 'enabled'
+            ? await sendCompletion(config, transport, {
+                ...turn2BaseBody,
+                max_tokens: CLAUDE_THINKING_MIN_MAX_TOKENS,
+                thinking: { type: 'enabled', budget_tokens: CLAUDE_LEGACY_THINKING_BUDGET_TOKENS },
+            }, true, signal, undefined, true)
+            : turn1Outcome.mode === 'none'
+                ? await sendCompletion(config, transport, turn2BaseBody, true, signal)
+                : (await sendAnthropicThinkingCompletion(config, transport, turn2BaseBody, signal, 'high'))
+                    .result;
     const sseComplete = turn1.sseEventTypes.includes('message_start') && turn1.sseEventTypes.includes('message_stop');
-    const responseValid = turn1.text.trim().length > 0 && turn2.text.trim().length > 0;
+    const refusal = turn1.refusal ?? turn2?.refusal ?? null;
+    const responseValid = !refusal && turn1.text.trim().length > 0 && (turn2?.text.trim().length ?? 0) > 0;
     const crossFamilyMismatch = isCrossFamilyModelMismatch(config.model, returnedModel);
     checks.push({
         id: 'l1-anthropic-availability',
         layer: 'layer1',
         dimension: 'authenticity',
         title: 'Anthropic multi-turn availability & model identity check',
-        status: !responseValid || crossFamilyMismatch ? 'fail' : 'pass',
-        summary: crossFamilyMismatch
-            ? `Returned model "${returnedModel}" conflicts with requested Claude family model "${config.model}".`
-            : responseValid
-                ? `Multi-turn completion succeeded (returned model "${returnedModel ?? config.model}").`
-                : 'Multi-turn completion returned an empty response.',
+        status: refusal ? 'warn' : !responseValid || crossFamilyMismatch ? 'fail' : 'pass',
+        summary: refusal
+            ? describeUpstreamRefusal(refusal)
+            : crossFamilyMismatch
+                ? `Returned model "${returnedModel}" conflicts with requested Claude family model "${config.model}".`
+                : responseValid
+                    ? `Multi-turn completion succeeded (returned model "${returnedModel ?? config.model}").`
+                    : 'Multi-turn completion returned an empty response.',
         metrics: {
             returnedModel: returnedModel ?? 'none',
             crossFamilyMismatch,
@@ -416,14 +424,16 @@ async function runAnthropicLayer1(config, transport, signal, onStep) {
         layer: 'layer1',
         dimension: 'protocol_native',
         title: 'Anthropic native thinking signature observation',
-        status: !responseValid ? 'fail' : hasThinkingOrRedacted ? 'pass' : 'skip',
-        summary: !responseValid
-            ? 'Multi-turn completion did not produce a valid reply.'
-            : hasThinkingOrRedacted
-                ? `Captured ${turn1.signatureDeltaCount} signature_delta chunk(s) (${turn1.thinkingSignatureChars} chars) and ${turn1.redactedThinkingCount} redacted_thinking block(s); multi-turn verbatim replay succeeded (${turn1Outcome.mode}${turn1Outcome.effort !== 'none' ? `:${turn1Outcome.effort}` : ''}).`
-                : nonFlagshipClaude
-                    ? 'Native stream and multi-turn continuation succeeded on lightweight Claude tier (no thinking signature required).'
-                    : `Streaming and multi-turn continuation succeeded without encrypted thinking signatures (mode=${turn1Outcome.mode}; compatible wrapper or provider setting—recorded neutrally without affecting authenticity verdict).`,
+        status: refusal ? 'skip' : !responseValid ? 'fail' : hasThinkingOrRedacted ? 'pass' : 'skip',
+        summary: refusal
+            ? describeUpstreamRefusal(refusal)
+            : !responseValid
+                ? 'Multi-turn completion did not produce a valid reply.'
+                : hasThinkingOrRedacted
+                    ? `Captured ${turn1.signatureDeltaCount} signature_delta chunk(s) (${turn1.thinkingSignatureChars} chars) and ${turn1.redactedThinkingCount} redacted_thinking block(s); multi-turn verbatim replay succeeded (${turn1Outcome.mode}${turn1Outcome.effort !== 'none' ? `:${turn1Outcome.effort}` : ''}).`
+                    : nonFlagshipClaude
+                        ? 'Native stream and multi-turn continuation succeeded on lightweight Claude tier (no thinking signature required).'
+                        : `Streaming and multi-turn continuation succeeded without encrypted thinking signatures (mode=${turn1Outcome.mode}; compatible wrapper or provider setting—recorded neutrally without affecting authenticity verdict).`,
         metrics: {
             returnedModel: returnedModel ?? 'none',
             thinkingMode: turn1Outcome.mode,
@@ -607,7 +617,7 @@ async function runAnthropicLayer1(config, transport, signal, onStep) {
         observation,
         protocol: config.protocol,
         returnedModel,
-        requestId: turn1.requestId ?? turn2.requestId,
+        requestId: turn1.requestId ?? turn2?.requestId ?? null,
         checks,
         jitter: turn1.jitter,
         differentialDelta: {

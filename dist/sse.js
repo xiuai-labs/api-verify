@@ -1,3 +1,6 @@
+export function describeUpstreamRefusal(refusal) {
+    return `Upstream safety classifier refused the request (stop_reason=refusal, category=${refusal.category ?? 'unknown'}); this is the model provider's policy decision, not a gateway fault.`;
+}
 export class CircuitBreakError extends Error {
     info;
     constructor(info) {
@@ -148,6 +151,7 @@ function createInitialState() {
         model: null,
         responseId: null,
         finishReason: null,
+        refusal: null,
         inputTokens: null,
         outputTokens: null,
         cacheCreationInputTokens: null,
@@ -159,6 +163,15 @@ function createInitialState() {
         redactedThinkingCount: 0,
         geminiParts: [],
         geminiThoughtSignatures: [],
+    };
+}
+function captureRefusal(state, stopDetails) {
+    if (state.finishReason !== 'refusal')
+        return;
+    const details = asRecord(stopDetails);
+    state.refusal = {
+        category: asString(details.category) || null,
+        explanation: asString(details.explanation) || null,
     };
 }
 function mergeAnthropicUsage(state, usageObj) {
@@ -277,6 +290,7 @@ function consumeAnthropicEvent(state, payload) {
         const delta = asRecord(payload.delta);
         if (asString(delta.stop_reason))
             state.finishReason = asString(delta.stop_reason);
+        captureRefusal(state, delta.stop_details);
         mergeAnthropicUsage(state, asRecord(payload.usage));
         return false;
     }
@@ -287,6 +301,7 @@ function consumeAnthropicEvent(state, payload) {
             state.responseId = asString(payload.id);
         if (asString(payload.stop_reason))
             state.finishReason = asString(payload.stop_reason);
+        captureRefusal(state, payload.stop_details);
         mergeAnthropicUsage(state, asRecord(payload.usage));
         payload.content.forEach((entry, idx) => {
             const block = asRecord(entry);
@@ -625,6 +640,7 @@ export async function readProtocolResponse(response, protocol, apiKey, startTime
         responseId: state.responseId,
         requestId,
         finishReason: state.finishReason,
+        refusal: state.refusal,
         usage,
         jitter,
         sseEventTypes: state.sseEventTypes,

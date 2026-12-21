@@ -5,7 +5,7 @@ import type { CircuitBreakInfo, FingerprintChallenge, LayerSelection, VerifyProg
 export declare const DEFAULT_MAX_MESSAGES_REQUESTS_PER_RUN = 5;
 export declare const DEFAULT_MAX_CONSECUTIVE_ZERO_OUTPUT = 2;
 export declare const DEFAULT_CC_L4_RETRY_DELAY_MS = 5000;
-export type LocalProxyGuardReason = 'messages_limit' | 'consecutive_zero_output' | 'upstream_circuit_break';
+export type LocalProxyGuardReason = 'messages_limit' | 'consecutive_zero_output' | 'upstream_circuit_break' | 'upstream_refusal';
 export type LocalProxyGuardEvent = {
     readonly reason: LocalProxyGuardReason;
     readonly message: string;

@@ -4,11 +4,11 @@ import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildChallengeSet, matchModelInLibrary, } from "./dubias/index.js";
-import { deriveLayer1AuthenticityStatus, deriveProtocolObservation } from "./layer1-protocol.js";
+import { buildTokenBucketPrompt, deriveLayer1AuthenticityStatus, deriveProtocolObservation, } from "./layer1-protocol.js";
 import { analyzeSampleReply, buildReplacementChallenge, DEFAULT_L3_SAMPLE_RETRIES, DEFAULT_L3_SAMPLE_RETRY_DELAY_MS, evaluateFingerprintSamples, extractBaselineMeta, shouldCollectSecondFingerprintRound, } from "./layer3-fingerprint.js";
-import { extractJsonAnswer, generateBoundaryCodeTask, generateNeedle16kTask, generateStateMachineTask, gradeSanityTask, } from "./layer4-sanity.js";
+import { buildRefusedSanityResult, extractJsonAnswer, generateBoundaryCodeTask, generateNeedle16kTask, generateStateMachineTask, gradeSanityTask, summarizeSanityStatus, } from "./layer4-sanity.js";
 import { DEFAULT_TIMEOUT_MS, isCrossFamilyModelMismatch, isFlagshipModel, normalizeModelId, sleepWithSignal, } from "./protocols.js";
-import { CircuitBreakError, computeJitterMetrics, inspectHttpFailure, readProtocolResponse, redactSecret, } from "./sse.js";
+import { CircuitBreakError, computeJitterMetrics, describeUpstreamRefusal, inspectHttpFailure, readProtocolResponse, redactSecret, } from "./sse.js";
 const HOP_BY_HOP_REQUEST_HEADERS = new Set([
     'host',
     'content-length',
@@ -77,7 +77,10 @@ function isMessagesEndpoint(path) {
     }
 }
 function isZeroOutputCompletion(parsed) {
-    return Boolean(parsed && parsed.usage.outputTokens === 0 && parsed.text.trim().length === 0);
+    return Boolean(parsed && !parsed.refusal && parsed.usage.outputTokens === 0 && parsed.text.trim().length === 0);
+}
+function findUpstreamRefusal(exchanges) {
+    return exchanges.find((e) => e.parsed?.refusal)?.parsed?.refusal ?? null;
 }
 export async function startTransparentAnthropicProxy(options) {
     const fetchImpl = options.fetchImpl ?? fetch;
@@ -289,6 +292,14 @@ export async function startTransparentAnthropicProxy(options) {
                     reason: 'upstream_circuit_break',
                     message: circuitBreak.message,
                     model: requestedModel ?? parsed?.model ?? null,
+                    messagesRequestCount,
+                });
+            }
+            else if (isMessagesPost && upstream.ok && parsed?.refusal) {
+                triggerLocalGuard({
+                    reason: 'upstream_refusal',
+                    message: `Local proxy guard stopped Claude Code retries: ${describeUpstreamRefusal(parsed.refusal)}`,
+                    model: requestedModel ?? parsed.model,
                     messagesRequestCount,
                 });
             }
@@ -628,6 +639,16 @@ function hasParsedSignatureEvidence(parsed) {
             parsed.signatureDeltaCount > 0 ||
             parsed.redactedThinkingCount > 0));
 }
+function toClaudeCodeL4Check(spec, result) {
+    return {
+        id: `l4-cc-${spec.kind}`,
+        layer: 'layer4',
+        title: spec.title,
+        status: result.status,
+        summary: result.summary,
+        metrics: { latencyMs: result.latencyMs, reasoningObserved: result.reasoningObserved },
+    };
+}
 function inspectClaudeCodeL4Failure(invocation, replyText, expectedKeys) {
     const status = invocation.exchange?.status ?? null;
     const detail = invocation.localGuard?.message ??
@@ -750,8 +771,7 @@ export async function runClaudeCodeVerificationSuite(options) {
                 total: 1,
             });
             const canary = buildRandomCanaryTag();
-            const l1Prompt = `Analyze this rate-limiter token bucket trace (capacity=120 tokens, refill_rate=15 tokens/sec starting full at t=0s; request_1 consumes 90 at t=0s, request_2 requests 75 at t=2s, request_3 requests 60 at t=5s). ` +
-                `Compute the remaining balance after each request (noting if any request is rejected) and state the final balance plus one operational mitigation in two concise sentences, ending your reply with the exact boundary marker ${canary}. Do not invoke tools.`;
+            const l1Prompt = `${buildTokenBucketPrompt(canary)} Do not invoke tools.`;
             let { invocation, usedEffort } = await runClaudeCliWithEffortFallback({
                 claudeCliPath,
                 model: options.model,
@@ -824,8 +844,11 @@ export async function runClaudeCodeVerificationSuite(options) {
                 (invocation.localGuard.reason === 'consecutive_zero_output' ||
                     !httpOk ||
                     replyText.trim().length === 0);
+            const refusal = findUpstreamRefusal(invocation.exchanges);
+            const refusalSummary = refusal ? describeUpstreamRefusal(refusal) : null;
             const crossFamilyMismatch = isCrossFamilyModelMismatch(options.model, parsed?.model ?? null);
-            const basicAvailabilityOk = Boolean(!blockedByLocalGuard &&
+            const basicAvailabilityOk = Boolean(!refusal &&
+                !blockedByLocalGuard &&
                 !zeroOutputEmpty &&
                 !crossFamilyMismatch &&
                 httpOk &&
@@ -837,16 +860,18 @@ export async function runClaudeCodeVerificationSuite(options) {
                     : zeroOutputEmpty
                         ? 'Upstream returned 0 output tokens with an empty completion.'
                         : exchange?.errorText);
+            const l1FailedSummary = `Claude Code request failed (HTTP ${exchange?.status ?? 'none'}${l1FailureDetail ? `: ${l1FailureDetail}` : ''}).`;
             const l1Checks = [
                 {
                     id: 'l1-claude-code-availability',
                     layer: 'layer1',
                     dimension: 'authenticity',
                     title: 'Claude Code CLI availability & model identity check',
-                    status: basicAvailabilityOk ? 'pass' : 'fail',
-                    summary: basicAvailabilityOk
-                        ? `Claude Code request succeeded via ${detectedClientIdentity ?? 'claude-cli'} (returned model "${parsed?.model ?? options.model}").`
-                        : `Claude Code request failed (HTTP ${exchange?.status ?? 'none'}${l1FailureDetail ? `: ${l1FailureDetail}` : ''}).`,
+                    status: refusal ? 'warn' : basicAvailabilityOk ? 'pass' : 'fail',
+                    summary: refusalSummary ??
+                        (basicAvailabilityOk
+                            ? `Claude Code request succeeded via ${detectedClientIdentity ?? 'claude-cli'} (returned model "${parsed?.model ?? options.model}").`
+                            : l1FailedSummary),
                     metrics: {
                         httpStatus: exchange?.status ?? null,
                         returnedModel: parsed?.model ?? 'none',
@@ -860,14 +885,19 @@ export async function runClaudeCodeVerificationSuite(options) {
                     layer: 'layer1',
                     dimension: 'protocol_native',
                     title: 'Claude Code CLI native SSE & encrypted thinking signature',
-                    status: !basicAvailabilityOk ? 'fail' : hasSig ? 'pass' : 'skip',
-                    summary: !basicAvailabilityOk
-                        ? `Claude Code request failed (HTTP ${exchange?.status ?? 'none'}${l1FailureDetail ? `: ${l1FailureDetail}` : ''}).`
-                        : hasSig
-                            ? `Captured ${parsed?.signatureDeltaCount ?? 0} signature_delta chunk(s) (${parsed?.thinkingSignatureChars ?? 0} chars) and ${parsed?.redactedThinkingCount ?? 0} redacted_thinking block(s) via ${detectedClientIdentity ?? 'claude-cli'} (effort=${effortLabel}).`
-                            : nonFlagship
-                                ? `Native Claude Code SSE stream succeeded on lightweight tier (${detectedClientIdentity ?? 'claude-cli'}).`
-                                : `Native Claude Code SSE stream succeeded (${detectedClientIdentity ?? 'claude-cli'}) without encrypted thinking signature blocks (recorded neutrally without affecting authenticity verdict).`,
+                    status: refusal || (basicAvailabilityOk && !hasSig)
+                        ? 'skip'
+                        : basicAvailabilityOk
+                            ? 'pass'
+                            : 'fail',
+                    summary: refusalSummary ??
+                        (!basicAvailabilityOk
+                            ? l1FailedSummary
+                            : hasSig
+                                ? `Captured ${parsed?.signatureDeltaCount ?? 0} signature_delta chunk(s) (${parsed?.thinkingSignatureChars ?? 0} chars) and ${parsed?.redactedThinkingCount ?? 0} redacted_thinking block(s) via ${detectedClientIdentity ?? 'claude-cli'} (effort=${effortLabel}).`
+                                : nonFlagship
+                                    ? `Native Claude Code SSE stream succeeded on lightweight tier (${detectedClientIdentity ?? 'claude-cli'}).`
+                                    : `Native Claude Code SSE stream succeeded (${detectedClientIdentity ?? 'claude-cli'}) without encrypted thinking signature blocks (recorded neutrally without affecting authenticity verdict).`),
                     metrics: {
                         httpStatus: exchange?.status ?? null,
                         returnedModel: parsed?.model ?? 'none',
@@ -903,11 +933,13 @@ export async function runClaudeCodeVerificationSuite(options) {
                         ? parsed.jitter.streamed && !parsed.jitter.suspectedBuffered
                         : null,
                     ttftMs: parsed?.jitter.ttftMs ?? null,
-                    summary: !basicAvailabilityOk
-                        ? 'Claude Code protocol observation unavailable because the request failed.'
-                        : hasSig
-                            ? `Native Claude Code pass-through with encrypted thinking signature (${parsed?.thinkingSignatureChars ?? 0} chars).`
-                            : 'Native Claude Code streaming succeeded without encrypted thinking signatures.',
+                    summary: refusalSummary
+                        ? 'Claude Code protocol observation unavailable because the upstream safety classifier refused the request.'
+                        : !basicAvailabilityOk
+                            ? 'Claude Code protocol observation unavailable because the request failed.'
+                            : hasSig
+                                ? `Native Claude Code pass-through with encrypted thinking signature (${parsed?.thinkingSignatureChars ?? 0} chars).`
+                                : 'Native Claude Code streaming succeeded without encrypted thinking signatures.',
                 },
                 protocol: 'anthropic',
                 returnedModel: parsed?.model ?? null,
@@ -1098,8 +1130,11 @@ export async function runClaudeCodeVerificationSuite(options) {
                         const parsed = invocation.exchange?.parsed ?? null;
                         const extraTexts = [...invocation.exchanges].reverse().map((e) => e.parsed?.text ?? '');
                         const replyText = selectBestSanityReplyText(invocation.stdout, parsed?.text, extraTexts, expectedKeys);
-                        const executionFailure = inspectClaudeCodeL4Failure(invocation, replyText, expectedKeys);
-                        return { invocation, parsed, replyText, executionFailure };
+                        const refusal = findUpstreamRefusal(invocation.exchanges);
+                        const executionFailure = refusal
+                            ? null
+                            : inspectClaudeCodeL4Failure(invocation, replyText, expectedKeys);
+                        return { invocation, parsed, replyText, refusal, executionFailure };
                     };
                     let outcome = await runTaskOnce();
                     if (outcome.executionFailure?.retryable && !options.signal?.aborted) {
@@ -1113,6 +1148,12 @@ export async function runClaudeCodeVerificationSuite(options) {
                         outcome = await runTaskOnce();
                     }
                     const latencyMs = Math.round(performance.now() - taskStart);
+                    if (outcome.refusal) {
+                        const refused = buildRefusedSanityResult(spec, outcome.refusal, latencyMs);
+                        taskResults.push(refused);
+                        l4Checks.push(toClaudeCodeL4Check(spec, refused));
+                        continue;
+                    }
                     if (outcome.executionFailure) {
                         const safeSummary = redactSecret(outcome.executionFailure.summary, options.apiKey).slice(0, 220);
                         const safeExcerpt = redactSecret(outcome.replyText ||
@@ -1134,17 +1175,7 @@ export async function runClaudeCodeVerificationSuite(options) {
                             summary: safeSummary,
                         };
                         taskResults.push(failed);
-                        l4Checks.push({
-                            id: `l4-cc-${spec.kind}`,
-                            layer: 'layer4',
-                            title: spec.title,
-                            status: 'fail',
-                            summary: failed.summary,
-                            metrics: {
-                                latencyMs: failed.latencyMs,
-                                reasoningObserved: false,
-                            },
-                        });
+                        l4Checks.push(toClaudeCodeL4Check(spec, failed));
                         continue;
                     }
                     const parsed = outcome.parsed;
@@ -1155,17 +1186,7 @@ export async function runClaudeCodeVerificationSuite(options) {
                             parsed.reasoningText.trim().length > 0));
                     const graded = gradeSanityTask(spec, outcome.replyText, reasoningObserved, latencyMs);
                     taskResults.push(graded);
-                    l4Checks.push({
-                        id: `l4-cc-${spec.kind}`,
-                        layer: 'layer4',
-                        title: spec.title,
-                        status: graded.status,
-                        summary: graded.summary,
-                        metrics: {
-                            latencyMs: graded.latencyMs,
-                            reasoningObserved: graded.reasoningObserved,
-                        },
-                    });
+                    l4Checks.push(toClaudeCodeL4Check(spec, graded));
                 }
                 catch (error) {
                     if (error instanceof CircuitBreakError)
@@ -1195,10 +1216,8 @@ export async function runClaudeCodeVerificationSuite(options) {
                     });
                 }
             }
-            const passedCount = taskResults.filter((t) => t.status === 'pass').length;
-            const l4Status = passedCount === taskResults.length ? 'pass' : passedCount > 0 ? 'warn' : 'fail';
             layer4 = {
-                status: l4Status,
+                status: summarizeSanityStatus(taskResults),
                 flagshipAutoDetected: flagship,
                 tierLabel: flagship ? 'flagship' : 'standard',
                 tasks: taskResults,

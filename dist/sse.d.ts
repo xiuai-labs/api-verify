@@ -15,6 +15,11 @@ export type AnthropicContentBlock = {
     readonly name: string;
     readonly input: Record<string, unknown>;
 };
+export type UpstreamRefusal = {
+    readonly category: string | null;
+    readonly explanation: string | null;
+};
+export declare function describeUpstreamRefusal(refusal: UpstreamRefusal): string;
 export type GeminiPart = {
     readonly text?: string;
     readonly thought?: boolean;
@@ -28,6 +33,7 @@ export type ParsedCompletion = {
     readonly responseId: string | null;
     readonly requestId: string | null;
     readonly finishReason: string | null;
+    readonly refusal: UpstreamRefusal | null;
     readonly usage: TokenUsageSummary;
     readonly jitter: SseJitterMetrics;
     readonly sseEventTypes: readonly string[];

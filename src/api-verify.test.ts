@@ -256,6 +256,41 @@ describe('protocols & Claude conflict-avoidance rules', () => {
 })
 
 describe('Layer 1: Anthropic, Gemini, OpenAI, SSE jitter & circuit breakers', () => {
+  it('reports a Claude turn-1 safety refusal as a warning and skips the turn-2 continuation', async () => {
+    const prompts: string[] = []
+    const transport: VerifyTransport = async (req) => {
+      const body = (req.body ?? {}) as Record<string, unknown>
+      const rawPrompt = JSON.stringify(body.messages ?? '')
+      prompts.push(rawPrompt)
+      if (rawPrompt.includes('token bucket')) {
+        return sseResponse([
+          `data: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_r', model: 'claude-opus-5-5', usage: { input_tokens: 2, output_tokens: 0 } } })}`,
+          `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'refusal', stop_details: { type: 'refusal', category: 'frontier_llm', explanation: 'blocked' } }, usage: { output_tokens: 0 } })}`,
+          `data: ${JSON.stringify({ type: 'message_stop' })}`,
+        ])
+      }
+      return sseResponse([
+        `data: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_x', model: 'claude-opus-5-5', usage: { input_tokens: 40 } } })}`,
+        `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: 'timeout_ms=1575 retries=2' } })}`,
+        `data: ${JSON.stringify({ type: 'message_stop' })}`,
+      ])
+    }
+
+    const result = await runLayer1Protocol(
+      {
+        baseUrl: 'https://router-api.xiu.ai',
+        apiKey: 'test-key-1234',
+        protocol: 'anthropic',
+        model: 'claude-opus-5-5',
+      },
+      transport,
+    )
+    const availability = result.checks.find((c) => c.id === 'l1-anthropic-availability')
+    expect(availability?.status).toBe('warn')
+    expect(availability?.summary).toContain('category=frontier_llm')
+    expect(prompts.some((p) => p.includes('alert metric'))).toBe(false)
+  })
+
   it('runs Claude positive multi-turn thinking replay, prompt cache reconciliation & S1 diff without forbidden probes', async () => {
     const sentBodies: Record<string, unknown>[] = []
     let callIdx = 0
@@ -1019,14 +1054,14 @@ describe('Layer 1: Anthropic, Gemini, OpenAI, SSE jitter & circuit breakers', ()
         )
       }
       const rawPrompt = JSON.stringify(body.messages ?? '')
-      if (rawPrompt.includes('deterministic billing pipeline transitions')) {
+      if (rawPrompt.includes('usage-billing worker')) {
         return sseResponse([
           `data: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_l4_1', model: 'claude-opus-4-7', usage: { input_tokens: 180 } } })}`,
           `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: JSON.stringify(expectedSm) } })}`,
           `data: ${JSON.stringify({ type: 'message_stop' })}`,
         ])
       }
-      if (rawPrompt.includes('Trace the exact final values')) {
+      if (rawPrompt.includes('from our metrics aggregator')) {
         return sseResponse([
           `data: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_l4_2', model: 'claude-opus-4-7', usage: { input_tokens: 160 } } })}`,
           `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: JSON.stringify(expectedBc) } })}`,
@@ -2459,15 +2494,15 @@ describe('Layer 4: Flagship anti-downgrade dynamic probes & deterministic gradin
     const codeTask = generateBoundaryCodeTask(13579)
     const needleTask = generateNeedle16kTask(97531)
 
-    expect(stateTask.prompt).toContain('briefly trace intermediate values')
+    expect(stateTask.prompt).toContain('Walk through it briefly')
     expect(stateTask.prompt).not.toContain('Return ONLY')
     expect(stateTask.prompt).not.toMatch(/step by step|<thinking>|chain of thought|思考过程/iu)
 
-    expect(codeTask.prompt).toContain('briefly trace intermediate values')
+    expect(codeTask.prompt).toContain('Walk through it briefly')
     expect(codeTask.prompt).not.toContain('Return ONLY')
     expect(codeTask.prompt).not.toMatch(/step by step|<thinking>|chain of thought|思考过程/iu)
 
-    expect(needleTask.prompt).toContain('Return ONLY a single compact JSON object')
+    expect(needleTask.prompt).toContain('Reply with just compact JSON')
 
     const stateJson = JSON.stringify(stateTask.expectedAnswer)
     const stateKeys = Object.keys(stateTask.expectedAnswer)
@@ -3390,7 +3425,7 @@ describe('Claude Code transparent proxy runner (zero forged headers & offline st
       seenEfforts.push(effortVal)
       const prompt = spawnArgs[spawnArgs.length - 1] ?? ''
       const isL4 =
-        prompt.includes('billing pipeline transitions') ||
+        prompt.includes('usage-billing worker') ||
         prompt.includes('executing the JavaScript snippet')
 
       const script = [
@@ -3465,7 +3500,7 @@ describe('Claude Code transparent proxy runner (zero forged headers & offline st
             `data: ${JSON.stringify({ type: 'message_stop' })}`,
           ])
         }
-        if (prompt.includes('billing pipeline transitions')) {
+        if (prompt.includes('usage-billing worker')) {
           return sseResponse([
             `data: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_l4_0', model: 'claude-opus-4-6' } })}`,
             `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '' } })}`,
@@ -3696,6 +3731,97 @@ describe('Claude Code transparent proxy runner (zero forged headers & offline st
     expect(hardCapReport.layer1?.checks[0]?.summary).toContain('max 5')
   })
 
+  it('reports an upstream safety refusal as a warning, stops Claude CLI retries after the first refusal, and never retries refused L4 tasks', async () => {
+    const { detector } = await decodeCompressedDetector(
+      detectorGz,
+      manifest.detector.detector_sha256,
+    )
+    const retryingCliSpawn: Parameters<typeof runClaudeCodeVerificationSuite>[0]['spawnImpl'] = (
+      _cmd,
+      spawnArgs,
+      spawnOpts,
+    ) => {
+      const script = [
+        'const base = process.env.ANTHROPIC_BASE_URL;',
+        'const tok = process.env.ANTHROPIC_AUTH_TOKEN;',
+        '(async () => {',
+        '  for (let i = 0; i < 3; i += 1) {',
+        '    const r = await fetch(base + "/v1/messages", {',
+        '      method: "POST",',
+        '      headers: { "content-type": "application/json", "user-agent": "claude-cli/2.1.353 (external, sdk-cli)", "authorization": "Bearer " + tok },',
+        '      body: JSON.stringify({ model: "claude-sonnet-5-5", stream: true, attempt: i + 1 })',
+        '    });',
+        '    await r.text();',
+        '  }',
+        '})();',
+      ].join('')
+      return spawn(process.execPath, ['-e', script, '--', ...spawnArgs], spawnOpts)
+    }
+
+    let upstreamCalls = 0
+    const report = await runClaudeCodeVerificationSuite({
+      baseUrl: 'https://router-api.xiu.ai',
+      apiKey: 'sk-cc-refusal',
+      model: 'claude-sonnet-5-5',
+      manifest,
+      detector,
+      layers: { layer1: true, layer2: false, layer3: false, layer4: true },
+      l4RetryDelayMs: 0,
+      spawnImpl: retryingCliSpawn,
+      fetchImpl: async () => {
+        upstreamCalls += 1
+        return sseResponse([
+          `data: ${JSON.stringify({ type: 'message_start', message: { id: `msg_refusal_${upstreamCalls}`, model: 'claude-sonnet-5-5', usage: { input_tokens: 2, output_tokens: 0 } } })}`,
+          `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'refusal', stop_details: { type: 'refusal', category: 'frontier_llm', explanation: 'This request was blocked by our safety classifiers.' } }, usage: { output_tokens: 0 } })}`,
+          `data: ${JSON.stringify({ type: 'message_stop' })}`,
+        ])
+      },
+    })
+
+    expect(upstreamCalls).toBe(3)
+    expect(report.overallStatus).not.toBe('fail')
+    expect(report.layer1?.checks[0]?.status).toBe('warn')
+    expect(report.layer1?.checks[0]?.summary).toContain('category=frontier_llm')
+    expect(report.layer4?.status).toBe('warn')
+    expect(report.layer4?.tasks.map((t) => t.status)).toEqual(['warn', 'warn'])
+  })
+
+  it('grades a Standard API L4 task refused by the upstream safety classifier as a warning, not a wrong answer', async () => {
+    const answer = JSON.stringify(generateBoundaryCodeTask(7 + 17).expectedAnswer)
+    let call = 0
+    const transport: VerifyTransport = async () => {
+      call += 1
+      if (call === 1) {
+        return sseResponse([
+          `data: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_r', model: 'claude-sonnet-5-5', usage: { input_tokens: 2, output_tokens: 0 } } })}`,
+          `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'refusal', stop_details: { type: 'refusal', category: 'frontier_llm', explanation: null } }, usage: { output_tokens: 0 } })}`,
+          `data: ${JSON.stringify({ type: 'message_stop' })}`,
+        ])
+      }
+      return sseResponse([
+        `data: ${JSON.stringify({ type: 'message_start', message: { id: 'msg_ok', model: 'claude-sonnet-5-5', usage: { input_tokens: 50, output_tokens: 0 } } })}`,
+        `data: ${JSON.stringify({ type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } })}`,
+        `data: ${JSON.stringify({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: answer } })}`,
+        `data: ${JSON.stringify({ type: 'message_delta', delta: { stop_reason: 'end_turn' }, usage: { output_tokens: 30 } })}`,
+        `data: ${JSON.stringify({ type: 'message_stop' })}`,
+      ])
+    }
+
+    const l4 = await runLayer4Sanity(
+      {
+        baseUrl: 'https://router-api.xiu.ai',
+        apiKey: 'test-key-1234',
+        protocol: 'anthropic',
+        model: 'claude-sonnet-5-5',
+      },
+      transport,
+      { includeNeedle16k: false, seed: 7 },
+    )
+    expect(l4.tasks.map((t) => t.status)).toEqual(['warn', 'pass'])
+    expect(l4.tasks[0]?.summary).toContain('category=frontier_llm')
+    expect(l4.status).toBe('warn')
+  })
+
   it('retries Claude Code L4 once on transient HTTP 502 or local proxy guard and passes on recovery', async () => {
     expect(DEFAULT_CC_L4_RETRY_DELAY_MS).toBe(5_000)
 
@@ -3749,7 +3875,7 @@ describe('Claude Code transparent proxy runner (zero forged headers & offline st
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { prompt?: string }
         const prompt = body.prompt ?? ''
-        if (prompt.includes('billing pipeline transitions')) {
+        if (prompt.includes('usage-billing worker')) {
           task1Calls += 1
           if (task1Calls === 1) {
             return new Response(
@@ -3834,7 +3960,7 @@ describe('Claude Code transparent proxy runner (zero forged headers & offline st
       fetchImpl: async (_url, init) => {
         const body = JSON.parse(String(init?.body ?? '{}')) as { prompt?: string }
         const prompt = body.prompt ?? ''
-        if (prompt.includes('billing pipeline transitions')) {
+        if (prompt.includes('usage-billing worker')) {
           task1Calls += 1
           return new Response(
             JSON.stringify({ error: { message: 'upstream gateway timeout 502' } }),
@@ -3937,7 +4063,7 @@ describe('Claude Code transparent proxy runner (zero forged headers & offline st
       spawnOpts,
     ) => {
       const prompt = spawnArgs[spawnArgs.length - 1] ?? ''
-      if (prompt.includes('billing pipeline transitions')) {
+      if (prompt.includes('usage-billing worker')) {
         task1Spawns += 1
         return spawn(
           process.execPath,

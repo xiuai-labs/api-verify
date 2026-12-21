@@ -6,6 +6,7 @@ export declare function decodeGeminiResponseIdTimestamp(responseId: string): {
     readonly deltaSeconds: number;
     readonly plausible: boolean;
 } | null;
+export declare function buildTokenBucketPrompt(canary: string): string;
 export declare function deriveLayer1AuthenticityStatus(checks: readonly CheckItemResult[]): CheckStatus;
 export declare function deriveProtocolObservation(layer1: Layer1Result | null): ProtocolObservation | null;
 export declare function runLayer1Protocol(config: VerifyTargetConfig, transport: VerifyTransport, options?: {

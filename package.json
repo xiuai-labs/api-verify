@@ -1,6 +1,6 @@
 {
   "name": "@xiuai/api-verify",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "Open-source multi-layer LLM API authenticity verification engine, CLI, and stateless anti-SSRF CORS proxy worker.",
   "keywords": [
     "llm",

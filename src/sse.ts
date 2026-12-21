@@ -11,6 +11,15 @@ export type AnthropicContentBlock =
       readonly input: Record<string, unknown>
     }
 
+export type UpstreamRefusal = {
+  readonly category: string | null
+  readonly explanation: string | null
+}
+
+export function describeUpstreamRefusal(refusal: UpstreamRefusal): string {
+  return `Upstream safety classifier refused the request (stop_reason=refusal, category=${refusal.category ?? 'unknown'}); this is the model provider's policy decision, not a gateway fault.`
+}
+
 export type GeminiPart = {
   readonly text?: string
   readonly thought?: boolean
@@ -25,6 +34,7 @@ export type ParsedCompletion = {
   readonly responseId: string | null
   readonly requestId: string | null
   readonly finishReason: string | null
+  readonly refusal: UpstreamRefusal | null
   readonly usage: TokenUsageSummary
   readonly jitter: SseJitterMetrics
   readonly sseEventTypes: readonly string[]
@@ -213,6 +223,7 @@ type StreamState = {
   model: string | null
   responseId: string | null
   finishReason: string | null
+  refusal: UpstreamRefusal | null
   inputTokens: number | null
   outputTokens: number | null
   cacheCreationInputTokens: number | null
@@ -233,6 +244,7 @@ function createInitialState(): StreamState {
     model: null,
     responseId: null,
     finishReason: null,
+    refusal: null,
     inputTokens: null,
     outputTokens: null,
     cacheCreationInputTokens: null,
@@ -244,6 +256,15 @@ function createInitialState(): StreamState {
     redactedThinkingCount: 0,
     geminiParts: [],
     geminiThoughtSignatures: [],
+  }
+}
+
+function captureRefusal(state: StreamState, stopDetails: unknown): void {
+  if (state.finishReason !== 'refusal') return
+  const details = asRecord(stopDetails)
+  state.refusal = {
+    category: asString(details.category) || null,
+    explanation: asString(details.explanation) || null,
   }
 }
 
@@ -343,6 +364,7 @@ function consumeAnthropicEvent(state: StreamState, payload: Record<string, unkno
   if (eventType === 'message_delta') {
     const delta = asRecord(payload.delta)
     if (asString(delta.stop_reason)) state.finishReason = asString(delta.stop_reason)
+    captureRefusal(state, delta.stop_details)
     mergeAnthropicUsage(state, asRecord(payload.usage))
     return false
   }
@@ -350,6 +372,7 @@ function consumeAnthropicEvent(state: StreamState, payload: Record<string, unkno
     if (asString(payload.model)) state.model = asString(payload.model)
     if (asString(payload.id)) state.responseId = asString(payload.id)
     if (asString(payload.stop_reason)) state.finishReason = asString(payload.stop_reason)
+    captureRefusal(state, payload.stop_details)
     mergeAnthropicUsage(state, asRecord(payload.usage))
     payload.content.forEach((entry, idx) => {
       const block = asRecord(entry)
@@ -687,6 +710,7 @@ export async function readProtocolResponse(
     responseId: state.responseId,
     requestId,
     finishReason: state.finishReason,
+    refusal: state.refusal,
     usage,
     jitter,
     sseEventTypes: state.sseEventTypes,

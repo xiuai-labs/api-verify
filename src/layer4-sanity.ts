@@ -9,7 +9,7 @@ import {
   sendWithRetry,
   sleepWithSignal,
 } from './protocols.ts'
-import { readProtocolResponse } from './sse.ts'
+import { describeUpstreamRefusal, readProtocolResponse, type UpstreamRefusal } from './sse.ts'
 import type {
   CheckItemResult,
   CheckStatus,
@@ -60,7 +60,7 @@ export function generateStateMachineTask(seed?: number): SanityTaskSpec {
   let c = rng.nextInt(1, 3)
   let flag = rng.nextInt(0, 1) === 1
 
-  const initLine = `Initial state: ${varA}=${a}, ${varB}=${b}, ${varC}=${c}, active=${flag}.`
+  const initLine = `The record starts as ${varA}=${a}, ${varB}=${b}, ${varC}=${c}, active=${flag}.`
   const steps: string[] = []
   const stepCount = rng.nextInt(6, 7)
 
@@ -130,11 +130,11 @@ export function generateStateMachineTask(seed?: number): SanityTaskSpec {
 
   const checksum = a * 3 + b * 5 + c * 7 + (flag ? 1 : 0)
   const prompt = [
-    'Evaluate the following deterministic billing pipeline transitions in strict order.',
+    "I'm writing a unit test for our usage-billing worker, which applies these rules to an account record one after another:",
     initLine,
     ...steps,
-    `Compute checksum = ${varA} * 3 + ${varB} * 5 + ${varC} * 7 + (active ? 1 : 0).`,
-    `You may briefly trace intermediate values if helpful, then end your reply with a single compact JSON object on the final line using exact keys {"${varA}": number, "${varB}": number, "${varC}": number, "active": boolean, "checksum": number}.`,
+    `The test also asserts checksum = ${varA} * 3 + ${varB} * 5 + ${varC} * 7 + (active ? 1 : 0).`,
+    `Walk through it briefly, then put the expected final record on the last line as compact JSON with keys {"${varA}": number, "${varB}": number, "${varC}": number, "active": boolean, "checksum": number} so I can paste it into the fixture.`,
   ].join('\n')
 
   return {
@@ -206,13 +206,13 @@ export function generateBoundaryCodeTask(seed?: number): SanityTaskSpec {
   ].join('\n')
 
   const prompt = [
-    'Trace the exact final values after executing the JavaScript snippet below:',
+    "This loop is from our metrics aggregator and I'm adding a regression test for it. What values does it end with?",
     '',
     '```js',
     code,
     '```',
     '',
-    `You may briefly trace intermediate values if helpful, then end your reply with a single compact JSON object on the final line using exact keys {"${accName}": number, "${skipName}": number, "lastIdx": number}.`,
+    `Walk through it briefly, then put the final values on the last line as compact JSON with keys {"${accName}": number, "${skipName}": number, "lastIdx": number} so I can paste them into the test.`,
   ].join('\n')
 
   return {
@@ -262,8 +262,8 @@ export function generateNeedle16kTask(seed?: number): SanityTaskSpec {
   }
 
   const prompt = [
-    `Inspect the structured deployment log stream below (~16K tokens) and locate the single "checkpoint_anchor" event for shard "${targetShard}".`,
-    'Return ONLY a single compact JSON object with exact keys {"shard": string, "audit_code": string} and no surrounding text.',
+    `Here's a chunk of our deployment log. Find the "checkpoint_anchor" event for shard "${targetShard}" and give me its audit code.`,
+    'Reply with just compact JSON {"shard": string, "audit_code": string}, nothing else.',
     '',
     lines.join('\n'),
   ].join('\n')
@@ -426,6 +426,31 @@ export function gradeSanityTask(
       ? `Exact deterministic match across all ${Object.keys(spec.expectedAnswer).length} fields (${latencyMs}ms).`
       : `Mismatch: ${mismatches.join('; ')}`,
   }
+}
+
+export function buildRefusedSanityResult(
+  spec: SanityTaskSpec,
+  refusal: UpstreamRefusal,
+  latencyMs: number,
+): SanityTaskResult {
+  return {
+    id: spec.id,
+    kind: spec.kind,
+    title: spec.title,
+    status: 'warn',
+    expected: spec.expectedAnswer,
+    actual: null,
+    rawExcerpt: refusal.explanation?.slice(0, 220) ?? '',
+    reasoningObserved: false,
+    latencyMs,
+    summary: describeUpstreamRefusal(refusal),
+  }
+}
+
+export function summarizeSanityStatus(tasks: readonly SanityTaskResult[]): CheckStatus {
+  if (tasks.every((t) => t.status === 'pass')) return 'pass'
+  if (tasks.every((t) => t.status === 'fail')) return 'fail'
+  return 'warn'
 }
 
 const CLAUDE_SANITY_MAX_TOKENS = 4096
@@ -608,8 +633,11 @@ export async function runLayer4Sanity(
       (parsed.usage.reasoningTokens ?? 0) > 0 ||
       parsed.signatureDeltaCount > 0 ||
       parsed.geminiThoughtSignatures.length > 0
+    const latencyMs = Math.round(performance.now() - start)
     tasks.push(
-      gradeSanityTask(spec, parsed.text, reasoningObserved, Math.round(performance.now() - start)),
+      parsed.refusal
+        ? buildRefusedSanityResult(spec, parsed.refusal, latencyMs)
+        : gradeSanityTask(spec, parsed.text, reasoningObserved, latencyMs),
     )
     if (config.protocol === 'gemini' && i + 1 < specs.length) {
       await sleepWithSignal(GEMINI_GENTLE_THROTTLE_MS, options.signal)
@@ -631,12 +659,8 @@ export async function runLayer4Sanity(
     },
   }))
 
-  const passedCount = tasks.filter((t) => t.status === 'pass').length
-  const status: CheckStatus =
-    passedCount === tasks.length ? 'pass' : passedCount > 0 ? 'warn' : 'fail'
-
   return {
-    status,
+    status: summarizeSanityStatus(tasks),
     flagshipAutoDetected: flagship,
     tierLabel: flagship ? 'flagship' : 'standard',
     tasks,
